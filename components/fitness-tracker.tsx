@@ -8305,6 +8305,9 @@ function finColorAhorro(n) { return n >= 0 ? "#7AB85A" : "#C9724C"; }
 // Tarjeta en el selector principal
 function FinTarjetaSelector({ onAbrir }) {
   const { cargando, datos } = useFinMes(vpMesId());
+  const [meta, setMeta] = useState(null);
+  useEffect(() => { finLeerMeta().then(setMeta).catch(() => {}); }, []);
+  const falta = meta?.configurada ? finAvisoMeta(datos, meta) : null;
   const sub = cargando ? "Cargando…"
     : !datos ? "Tocá para ver tus números"
     : !datos.cargaIngresos ? "Cargá tus ingresos del mes →"
@@ -8319,6 +8322,7 @@ function FinTarjetaSelector({ onAbrir }) {
           AHORRO DEL MES
         </div>
         <div style={{ fontSize:10, color:G.textSec, marginTop:2 }}>{sub}</div>
+        {falta && <div style={{ fontSize:10, color:"#C9724C", marginTop:2 }}>⚠️ ${gfFmt(falta)} debajo de la meta del depto</div>}
       </div>
       {datos?.cargaIngresos && (
         <span style={{ fontSize:15, fontWeight:700, color:finColorAhorro(datos.ahorro) }}>${gfFmt(datos.ahorro)}</span>
@@ -8338,7 +8342,181 @@ function FinFila({ label, valor, signo, color, fuerte }) {
   );
 }
 
+// ── META DEPTO ──────────────────────────────────────────────────────────────
+// Valores iniciales tomados del "Plan 12 meses: mi primer dpto propio" (dic-2026):
+// ahorro de $1.300.000/mes y unos USD 11.000 en 12 meses, dólar a $1.650. Todo editable.
+const FIN_META_PATH = "vida_personal/_finanzas/meta/actual";
+const FIN_LS_META = "fin_meta_v1";
+const FIN_META_DEFAULT = { ahorroInicial:0, metaMensual:1300000, objetivoUSD:11000, tipoCambio:1650, mesInicio:"2026-12" };
+async function finLeerMeta() {
+  const m = await gfLeer(FIN_META_PATH, FIN_LS_META, null);
+  return { ...FIN_META_DEFAULT, ...(m || {}), configurada: !!m };
+}
+function finMesesDesde(desde, hasta) {
+  const out = []; let m = desde;
+  while (m <= hasta && out.length < 36) { out.push(m); m = gfMesSiguiente(m); }
+  return out;
+}
+// Aviso del mes en curso: compara el ahorro (pagando los fijos que faltan) con la meta
+function finAvisoMeta(datos, meta) {
+  if (!datos?.cargaIngresos || !meta?.metaMensual) return null;
+  const falta = meta.metaMensual - datos.ahorroProyectado;
+  return falta > 0 ? falta : null;
+}
+
+function VpMetaDepto() {
+  const [meta, setMeta] = useState(null);
+  const [form, setForm] = useState(null);
+  const [editando, setEditando] = useState(false);
+  const [meses, setMeses] = useState(null);
+  const [estado, setEstado] = useState("idle");
+  const midHoy = vpMesId();
+
+  useEffect(() => { finLeerMeta().then(m => { setMeta(m); if (!m.configurada) setEditando(true); }); }, []);
+  useEffect(() => {
+    if (!meta) return;
+    let vivo = true;
+    const mids = finMesesDesde(meta.mesInicio, midHoy);
+    Promise.all(mids.map(finCargarMes)).then(r => { if (vivo) setMeses(r); }).catch(() => { if (vivo) setMeses([]); });
+    return () => { vivo = false; };
+  }, [meta?.mesInicio]);
+  useEffect(() => {
+    if (meta && editando) setForm({
+      ahorroInicial: meta.ahorroInicial ? gfFmt(meta.ahorroInicial) : "",
+      metaMensual: gfFmt(meta.metaMensual), objetivoUSD: gfFmt(meta.objetivoUSD),
+      tipoCambio: gfFmt(meta.tipoCambio), mesInicio: meta.mesInicio,
+    });
+  }, [editando]);
+
+  async function guardar() {
+    setEstado("saving");
+    const nueva = {
+      ahorroInicial: gfMonto(form.ahorroInicial), metaMensual: gfMonto(form.metaMensual),
+      objetivoUSD: gfMonto(form.objetivoUSD), tipoCambio: gfMonto(form.tipoCambio) || FIN_META_DEFAULT.tipoCambio,
+      mesInicio: /^\d{4}-\d{2}$/.test(form.mesInicio) ? form.mesInicio : midHoy,
+    };
+    const ok = await gfEscribir(FIN_META_PATH, FIN_LS_META, nueva);
+    setEstado(ok ? "idle" : "error");
+    if (ok) { setMeta({ ...nueva, configurada:true }); setEditando(false); }
+  }
+
+  if (!meta) return <div style={{ fontSize:12, color:G.textSec, textAlign:"center", padding:20 }}>Cargando…</div>;
+
+  const conDatos = (meses || []).filter(m => m.cargaIngresos);
+  const ahorrado = meta.ahorroInicial + conDatos.reduce((a, m) => a + m.ahorro, 0);
+  const objetivoARS = meta.objetivoUSD * meta.tipoCambio;
+  const pct = objetivoARS > 0 ? Math.max(0, Math.min(100, ahorrado / objetivoARS * 100)) : 0;
+  const ahorradoUSD = meta.tipoCambio ? ahorrado / meta.tipoCambio : 0;
+  const mesActual = (meses || []).find(m => m.mid === midHoy);
+  const falta = finAvisoMeta(mesActual, meta);
+  const restanteARS = Math.max(0, objetivoARS - ahorrado);
+  const mesesRestantes = meta.metaMensual > 0 ? Math.ceil(restanteARS / meta.metaMensual) : null;
+  const maxBar = Math.max(meta.metaMensual, ...(meses || []).map(m => Math.abs(m.ahorro)), 1);
+
+  const campo = (k, label, ph, tipo) => (
+    <div style={{ marginBottom:10 }}>
+      <div style={{ fontSize:10, color:G.textSec, marginBottom:4 }}>{label}</div>
+      <input value={form?.[k] ?? ""} placeholder={ph} type={tipo || "text"} inputMode={tipo ? undefined : "decimal"}
+        onChange={e => setForm(f => ({ ...f, [k]: e.target.value }))}
+        style={{ ...S.inp(false), width:"100%", boxSizing:"border-box", fontSize:15, colorScheme:"dark" }}/>
+    </div>
+  );
+
+  return (
+    <>
+      {editando && form ? (
+        <div style={{ ...S.card, padding:"14px" }}>
+          <div style={{ fontSize:9, color:G.gold, letterSpacing:2, marginBottom:10 }}>CONFIGURAR META</div>
+          {campo("objetivoUSD", "Anticipo objetivo (USD)", "11.000")}
+          {campo("tipoCambio", "Tipo de cambio ($ por USD)", "1.650")}
+          {campo("metaMensual", "Meta de ahorro por mes ($)", "1.300.000")}
+          {campo("ahorroInicial", "Ya ahorrado para el anticipo ($)", "0")}
+          {campo("mesInicio", "Mes de inicio", "2026-12", "month")}
+          <div style={{ display:"flex", gap:8 }}>
+            {meta.configurada && <button onClick={() => setEditando(false)} style={{ ...S.btn(false, false), flex:1 }}>Cancelar</button>}
+            <button onClick={guardar} disabled={estado === "saving"} style={{ ...S.btn(true, false), flex:2, padding:"12px" }}>
+              {estado === "saving" ? "Guardando…" : estado === "error" ? "Error, reintentar" : "Guardar meta"}
+            </button>
+          </div>
+          <div style={{ fontSize:10, color:G.textSec, marginTop:10, lineHeight:1.5 }}>
+            Valores sugeridos del plan de 12 meses. El fondo de emergencia ($4.000.000) no va acá: poné solo lo que ya separaste para el anticipo.
+          </div>
+        </div>
+      ) : (
+        <>
+          {falta && (
+            <div style={{ ...S.card, background:G.errBg, border:"1px solid #8A3A2A", padding:"12px" }}>
+              <div style={{ fontSize:12, color:"#E0A080", fontWeight:600 }}>⚠️ Este mes venís ${gfFmt(falta)} debajo de la meta</div>
+              <div style={{ fontSize:11, color:G.textSec, marginTop:4 }}>
+                Contando los fijos que faltan pagar. Cada gasto nuevo agranda la diferencia.
+              </div>
+            </div>
+          )}
+          <div style={{ ...S.card, padding:"14px" }}>
+            <div style={{ display:"flex", justifyContent:"space-between", alignItems:"baseline", marginBottom:8 }}>
+              <div style={{ fontSize:9, color:G.gold, letterSpacing:2 }}>PROGRESO AL ANTICIPO</div>
+              <button onClick={() => setEditando(true)}
+                style={{ background:"none", border:"none", color:G.textSec, fontSize:11, textDecoration:"underline", cursor:"pointer" }}>Editar</button>
+            </div>
+            <div style={{ fontSize:26, fontWeight:700, color:G.text }}>{Math.round(pct)}%</div>
+            <div style={{ height:10, background:G.surf2, borderRadius:5, overflow:"hidden", margin:"8px 0 10px" }}>
+              <div style={{ width:`${pct}%`, height:"100%", background:G.gold, transition:"width .4s" }}/>
+            </div>
+            <FinFila label="Ahorrado" valor={ahorrado} color={G.gold}/>
+            <div style={{ display:"flex", justifyContent:"space-between", padding:"6px 0", borderBottom:`1px solid ${G.border}`, fontSize:13 }}>
+              <span style={{ color:G.textSec }}>En dólares</span>
+              <span style={{ color:G.text }}>USD {gfFmt(Math.round(ahorradoUSD))} de {gfFmt(meta.objetivoUSD)}</span>
+            </div>
+            <FinFila label="Falta" valor={restanteARS}/>
+            <div style={{ fontSize:11, color:G.textSec, marginTop:8 }}>
+              Dólar a ${gfFmt(meta.tipoCambio)}.{mesesRestantes != null && restanteARS > 0 ? ` Al ritmo de la meta te faltan ${mesesRestantes} ${mesesRestantes === 1 ? "mes" : "meses"}.` : ""}
+            </div>
+          </div>
+
+          <div style={{ ...S.card, padding:"14px" }}>
+            <div style={{ fontSize:9, color:G.gold, letterSpacing:2, marginBottom:4 }}>AHORRO MES A MES</div>
+            <div style={{ fontSize:10, color:G.textSec, marginBottom:10 }}>La línea marca la meta de ${gfFmt(meta.metaMensual)}</div>
+            {meses === null ? (
+              <div style={{ fontSize:12, color:G.textSec }}>Cargando…</div>
+            ) : (
+              <div style={{ display:"flex", alignItems:"flex-end", gap:6, height:130, position:"relative",
+                borderBottom:`1px solid ${G.border}`, paddingTop:8 }}>
+                <div style={{ position:"absolute", left:0, right:0, bottom:`${meta.metaMensual / maxBar * 110}px`,
+                  borderTop:`1px dashed ${G.gold}88` }}/>
+                {meses.map(m => {
+                  const v = m.cargaIngresos ? m.ahorro : 0;
+                  const h = Math.max(2, Math.abs(v) / maxBar * 110);
+                  const ok = v >= meta.metaMensual;
+                  return (
+                    <div key={m.mid} style={{ flex:1, display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"flex-end", height:"100%" }}>
+                      <div title={`$${gfFmt(v)}`} style={{ width:"100%", maxWidth:28, height:h, borderRadius:"3px 3px 0 0",
+                        background: !m.cargaIngresos ? G.surf2 : v < 0 ? "#C9724C" : ok ? "#7AB85A" : G.gold }}/>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {meses && (
+              <div style={{ display:"flex", gap:6, marginTop:4 }}>
+                {meses.map(m => (
+                  <div key={m.mid} style={{ flex:1, textAlign:"center", fontSize:9, color:G.textSec }}>
+                    {MESES[Number(m.mid.slice(5)) - 1].slice(0, 3)}
+                  </div>
+                ))}
+              </div>
+            )}
+            <div style={{ fontSize:10, color:G.textSec, marginTop:10 }}>
+              Verde: llegó a la meta · Dorado: ahorró menos · Rojo: gastó más de lo que entró · Gris: sin ingresos cargados
+            </div>
+          </div>
+        </>
+      )}
+    </>
+  );
+}
+
 function VpFinanzas({ onBack }) {
+  const [tab, setTab] = useState("mes"); // mes | meta
   const [mid, setMid] = useState(vpMesId());
   const { cargando, datos } = useFinMes(mid);
   const [items, setItems] = useState(null);
@@ -8376,10 +8554,20 @@ function VpFinanzas({ onBack }) {
       <div style={{ textAlign:"center", marginBottom:14 }}>
         <div style={{ fontSize:28, marginBottom:6 }}>💰</div>
         <div style={{ fontSize:14, fontWeight:700, color:G.text, letterSpacing:1, fontFamily:"'Courier New',monospace" }}>
-          AHORRO DEL MES
+          {tab === "meta" ? "META DEPTO" : "AHORRO DEL MES"}
         </div>
       </div>
 
+      <div style={{ display:"flex", gap:6, marginBottom:14 }}>
+        {[["mes", "📊 Mes"], ["meta", "🏠 Meta Depto"]].map(([id, label]) => (
+          <button key={id} onClick={() => setTab(id)}
+            style={{ flex:1, padding:"10px", borderRadius:4, fontSize:13, cursor:"pointer",
+              border:`1px solid ${tab === id ? G.gold : G.border}`, background: tab === id ? G.goldDim : G.surf2,
+              color: tab === id ? G.gold : G.textSec, fontWeight: tab === id ? 700 : 400 }}>{label}</button>
+        ))}
+      </div>
+
+      {tab === "meta" ? <VpMetaDepto/> : <>
       {/* Selector de mes */}
       <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:12 }}>
         <button onClick={() => setMid(gfMesAnterior(mid))} style={S.btn(false, false)}>‹</button>
@@ -8442,6 +8630,7 @@ function VpFinanzas({ onBack }) {
           {estado === "saving" ? "Guardando…" : estado === "saved" ? "✓ Guardado" : estado === "error" ? "Error, reintentar" : "Guardar ingresos"}
         </button>
       </div>
+      </>}
     </div>
   );
 }
