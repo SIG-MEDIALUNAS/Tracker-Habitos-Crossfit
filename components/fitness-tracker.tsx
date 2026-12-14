@@ -9887,6 +9887,40 @@ async function avNotificar(avisos) {
   gfLsSet(AV_LS_NOTIF, ya);
 }
 
+// Push con la app cerrada: el celu se suscribe y el servidor (cron diario) manda los avisos
+const AV_PUSH_PATH = "vida_personal/_push/subs/actual";
+const AV_VAPID = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || "";
+function avB64ABytes(b64) {
+  const s = (b64 + "=".repeat((4 - b64.length % 4) % 4)).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(s); const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+async function avSuscribirPush() {
+  if (!AV_VAPID || !firebaseOk || !avSoportaNotif() || !("PushManager" in window) || Notification.permission !== "granted") return false;
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly:true, applicationServerKey:avB64ABytes(AV_VAPID) });
+    const j = sub.toJSON();
+    const sn = await getDoc(doc(db, AV_PUSH_PATH));
+    const lista = sn.exists() ? (sn.data().items || []) : [];
+    if (lista.some(x => x.endpoint === j.endpoint)) return true;
+    await setDoc(doc(db, AV_PUSH_PATH), { items:[...lista, { endpoint:j.endpoint, keys:j.keys, ts:Date.now() }].slice(-5) });
+    return true;
+  } catch(e) { return false; }
+}
+async function avProbarPush() {
+  const ok = await avSuscribirPush();
+  if (!ok) return AV_VAPID ? "No se pudo activar en este celu" : "Falta configurar las claves en Vercel";
+  try {
+    const r = await fetch("/api/push-test", { method:"POST", headers: await vpIaHeaders() });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) return d.error || "Error al enviar";
+    return d.enviados ? "Enviado. Cerrá la app y debería llegarte" : "No hay celulares suscriptos";
+  } catch(e) { return "Sin conexión"; }
+}
+
 // Panel de avisos del inicio
 function VpAvisosPanel({ onAccion }) {
   const avisos = useAvisos();
@@ -9897,8 +9931,11 @@ function VpAvisosPanel({ onAccion }) {
   async function activar() {
     await avRegistrarSW();
     try { const p = await Notification.requestPermission(); setPermiso(p); } catch(e) {}
+    await avSuscribirPush();
     try { window.dispatchEvent(new CustomEvent("vp-avisos")); } catch(e) {}
   }
+  const [prueba, setPrueba] = useState("");
+  async function probar() { setPrueba("Enviando…"); setPrueba(await avProbarPush()); }
   function marcar(a) {
     const n = { ...ok, ids:{ ...ok.ids, [a.id]:1 } };
     setOk(n); gfLsSet(AV_LS_OK, n);
@@ -9923,7 +9960,13 @@ function VpAvisosPanel({ onAccion }) {
           </button>
         )}
         {permiso === "denied" && <span style={{ fontSize:9, color:G.textDim }}>Notificaciones bloqueadas en el navegador</span>}
+        {permiso === "granted" && AV_VAPID && (
+          <button onClick={probar} style={{ fontSize:10, background:"none", color:G.textSec, border:`1px solid ${G.border}`, borderRadius:3, padding:"4px 8px", cursor:"pointer" }}>
+            Probar aviso
+          </button>
+        )}
       </div>
+      {prueba && <div style={{ fontSize:10, color:G.textSec, marginBottom:6 }}>{prueba}</div>}
       {activos.length === 0 ? (
         <div style={{ fontSize:11, color:"#7AB85A", marginTop:4 }}>✓ Todo al día</div>
       ) : lista.map(a => (
@@ -9949,7 +9992,7 @@ function VpAvisosPanel({ onAccion }) {
 // Notifica aunque el panel no esté a la vista (app abierta en otra pantalla)
 function VpNotificador() {
   const avisos = useAvisos();
-  useEffect(() => { avRegistrarSW(); }, []);
+  useEffect(() => { avRegistrarSW().then(() => avSuscribirPush()); }, []);
   useEffect(() => { if (avisos) avNotificar(avisos); }, [avisos]);
   return null;
 }
