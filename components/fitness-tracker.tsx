@@ -3164,6 +3164,715 @@ function VpCocina({ onBack, onVerRecetas, recetaSeleccionada, onLimpiarSeleccion
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
+// PREPARAR TUPPERS — flujo completo en una sola pantalla:
+//   1) Ingredientes en crudo, agrupados en componentes (pollo / mix papa-zanahoria /
+//      mix verdes), con lo que hay en Stock a la vista.
+//   2) Cocción: pesás cada componente ya cocido (tarando la olla). Si no lo pesás,
+//      se estima con factores típicos crudo→cocido.
+//   3) Reparto: cuántos gramos COCIDOS de cada componente van en cada tupper, con
+//      los macros del tupper comparados contra el objetivo del Plan.
+//   4) Guardar: descuenta del Stock y deja el lote en "Tuppers preparados".
+// Además, modo "Planificar compra": pedís X g cocido por tupper y te dice cuánto
+// comprar en crudo (y cuánto te falta según el Stock).
+// Los macros se calculan siempre sobre el peso CRUDO (al cocinar cambia el agua,
+// no los nutrientes).
+// ═══════════════════════════════════════════════════════════════════════════════
+function vpPrepararTuppersPath() {
+  return "vida_personal/_nutricion/preparar_tuppers/actual";
+}
+
+// Factores cocido ÷ crudo típicos (hervido / al horno sin dorar de más). Orientativos:
+// el factor real lo da la balanza en el paso 2 y queda guardado por componente.
+const VP_PREP_FACTORES = [
+  { claves:["pechuga","pollo","suprema"], f:0.73 },
+  { claves:["muslo"], f:0.70 },
+  { claves:["carne","lomo","bife","nalga","peceto","cuadril","picada","vacun","cerdo","solomillo"], f:0.72 },
+  { claves:["pescado","merluza","salmon","atun"], f:0.80 },
+  { claves:["arroz"], f:2.6 },
+  { claves:["fideo","pasta","tallarin"], f:2.3 },
+  { claves:["lenteja","garbanzo","poroto","legumbre"], f:2.7 },
+  { claves:["quinoa"], f:2.8 },
+  { claves:["avena"], f:2.5 },
+  { claves:["papa","batata","boniato"], f:0.95 },
+  { claves:["zanahoria","calabaza","zapallo anco","zapallo"], f:0.90 },
+  { claves:["zapallito","calabacin","zucchini"], f:0.80 },
+  { claves:["morron","pimiento"], f:0.75 },
+  { claves:["cebolla","puerro","verdeo"], f:0.70 },
+  { claves:["brocoli","coliflor","chaucha"], f:0.90 },
+  { claves:["espinaca","acelga","hoja"], f:0.60 },
+  { claves:["champi","hongo","seta"], f:0.60 },
+  { claves:["huevo"], f:1.0 },
+  { claves:["aceite"], f:1.0 },
+];
+function vpFactorCoccion(nombre) {
+  const n = vpNormalizarNombre(nombre||"").normalize("NFD").replace(/[̀-ͯ]/g,"");
+  const hit = VP_PREP_FACTORES.find(x => x.claves.some(c => n.includes(c)));
+  return hit ? hit.f : 0.85;
+}
+
+// Valores de referencia (por 100 g crudo) para lo que suele faltar en la Tabla
+// nutricional. Solo se usan si el ingrediente no está en tu 📊 Tabla.
+const VP_REF_EXTRA = [
+  { claves:["aceite"],             nombre:"Aceite de oliva",   prot:0,   kcal:884, carbs:0,  grasas:100 },
+  { claves:["arroz integral"],     nombre:"Arroz integral",    prot:7.5, kcal:360, carbs:76, grasas:2.7 },
+  { claves:["arroz"],              nombre:"Arroz blanco",      prot:7,   kcal:360, carbs:79, grasas:0.6 },
+  { claves:["fideo","pasta"],      nombre:"Fideos secos",      prot:12,  kcal:360, carbs:72, grasas:1.5 },
+  { claves:["batata","boniato"],   nombre:"Batata",            prot:1.6, kcal:86,  carbs:20, grasas:0.1 },
+  { claves:["lenteja"],            nombre:"Lentejas secas",    prot:24,  kcal:350, carbs:60, grasas:1 },
+  { claves:["garbanzo"],           nombre:"Garbanzos secos",   prot:19,  kcal:364, carbs:61, grasas:6 },
+  { claves:["quinoa"],             nombre:"Quinoa",            prot:14,  kcal:368, carbs:64, grasas:6 },
+  { claves:["palta","aguacate"],   nombre:"Palta",             prot:2,   kcal:160, carbs:9,  grasas:15 },
+  { claves:["calabaza","zapallo"], nombre:"Calabaza / zapallo",prot:1,   kcal:26,  carbs:6.5,grasas:0.1 },
+  { claves:["merluza","pescado"],  nombre:"Merluza",           prot:17,  kcal:85,  carbs:0,  grasas:1.5 },
+  { claves:["atun"],               nombre:"Atún al natural",   prot:26,  kcal:116, carbs:0,  grasas:1 },
+  { claves:["chaucha"],            nombre:"Chauchas",          prot:1.8, kcal:31,  carbs:7,  grasas:0.2 },
+  { claves:["acelga"],             nombre:"Acelga",            prot:1.8, kcal:19,  carbs:3.7,grasas:0.2 },
+];
+// Macros de G gramos crudos de un ingrediente: primero tu Tabla, después la referencia extra.
+function vpMacrosCrudo(nombre, gramos) {
+  if (!nombre?.trim() || !gramos) return null;
+  const calc = vpCalcularNutricionIngrediente(nombre, gramos/1000, "kg");
+  if (calc) return calc;
+  const n = vpNormalizarNombre(nombre).normalize("NFD").replace(/[̀-ͯ]/g,"");
+  const ref = VP_REF_EXTRA.find(x => x.claves.some(c => n.includes(c)));
+  if (!ref) return null;
+  const k = gramos/100;
+  return { kcal:ref.kcal*k, carbs:ref.carbs*k, prot:ref.prot*k, grasas:ref.grasas*k, encontrado:true, alimentoUsado:ref.nombre };
+}
+
+// Desayuno diario por defecto: 4 huevos fritos con manteca light + 2 Rapiditas con
+// 2 cdas de Finlandia light. Valores aproximados, editables en la pantalla.
+const VP_PREP_DESAYUNO = { id:"desayuno", texto:"Desayuno: 4 huevos fritos (manteca light) + 2 Rapiditas con Finlandia light", kcal:"610", prot:"34", carbs:"38", grasas:"33" };
+// Media mañana: 2-3 galletas de arroz (≈2,5), cada una con 1 cda de mermelada de arándanos y Finlandia light.
+const VP_PREP_COLACION = { id:"colacion", texto:"Media mañana: 2-3 galletas de arroz con mermelada de arándanos y Finlandia light", kcal:"250", prot:"6", carbs:"44", grasas:"5" };
+// Objetivo diario sugerido para 83,5 kg / 1,80 m / 25 años / CrossFit 3+ por semana, déficit moderado
+// (gasto estimado ~2.850 kcal). Se puede pasar al Winter Arc con un botón.
+const VP_PREP_OBJ_SUGERIDO = { kcal:2400, prot:180, carbs:260, grasas:70 };
+// Comidas de la fuente (almuerzo/cena) dentro del reparto del Winter Arc
+function vpPrepComidasFuente(reparto) {
+  const r = reparto || [];
+  const t = r.filter(x => String(x.id).startsWith("tupper"));
+  return t.length ? t : r.filter(x => x.id !== "desayuno" && x.id !== "colacion");
+}
+
+const VP_PREP_EJEMPLO = [
+  { id:"c1", nombre:"Pollo", ingredientes:[{ nombre:"Pechuga de Pollo (sin piel)", crudo:"1000" }], cocido:"", objetivo:"" },
+  { id:"c2", nombre:"Mix papa y zanahoria", ingredientes:[{ nombre:"Papa", crudo:"700" },{ nombre:"Zanahoria", crudo:"350" }], cocido:"", objetivo:"" },
+  { id:"c3", nombre:"Mix verdes", ingredientes:[{ nombre:"Zapallito verde (Calabacín)", crudo:"1300" },{ nombre:"Morrón (Pimiento)", crudo:"300" },{ nombre:"Cebolla", crudo:"400" }], cocido:"", objetivo:"" },
+];
+
+function VpPrepararTuppers({ onBack, onAbrirStock, onAbrirTabla }) {
+  const [modo, setModo]               = useState("cocinar"); // cocinar | compra
+  const [componentes, setComponentes] = useState(VP_PREP_EJEMPLO);
+  const [nTuppers, setNTuppers]       = useState("4");
+  const [aceite, setAceite]           = useState("0");       // cucharadas de aceite por tupper al servir
+  const [misFactores, setMisFactores] = useState({});        // { "pollo": 0.71 } por nombre de componente
+  // Comidas fijas de todos los días (desayuno, media mañana): se descuentan del objetivo diario
+  // antes de calcular cuánto servirte de las fuentes en almuerzo y cena.
+  const [fijas, setFijas]             = useState([VP_PREP_DESAYUNO, VP_PREP_COLACION]);
+  const [editFija, setEditFija]       = useState(null);
+  const [reparto, setReparto]         = useState("objetivo"); // objetivo | iguales
+  const [avisoPlan, setAvisoPlan]     = useState(null);
+  const [nombreLote, setNombreLote]   = useState("");
+  const [descontar, setDescontar]     = useState(true);
+  const [stock, setStock]             = useState([]);
+  const [plan, setPlan]               = useState(null);
+  const [tablaLista, setTablaLista]   = useState(!!vpTablaNutricionalCache);
+  const [loading, setLoading]         = useState(true);
+  const [guardado, setGuardado]       = useState(null);      // texto de confirmación
+  const [guardando, setGuardando]     = useState(false);
+
+  useEffect(() => {
+    if (!vpTablaNutricionalCache) vpCargarTablaNutricional().then(()=>setTablaLista(true)); else setTablaLista(true);
+    planCargarEstado().then(setPlan).catch(()=>{});
+    if (!firebaseOk) { setLoading(false); return; }
+    Promise.all([
+      getDoc(doc(db, vpPrepararTuppersPath())).catch(()=>null),
+      getDoc(doc(db, vpStockPath())).catch(()=>null),
+    ]).then(([snapP, snapS]) => {
+      if (snapP?.exists()) {
+        const d = snapP.data();
+        if (d.componentes?.length) setComponentes(d.componentes);
+        if (d.nTuppers) setNTuppers(String(d.nTuppers));
+        if (d.aceite != null) setAceite(String(d.aceite));
+        if (d.misFactores) setMisFactores(d.misFactores);
+        if (d.fijas?.length) setFijas(d.fijas);
+        else if (d.desayuno) setFijas([{ ...VP_PREP_DESAYUNO, ...d.desayuno, id:"desayuno" }, VP_PREP_COLACION]);
+        if (d.reparto) setReparto(d.reparto);
+      }
+      if (snapS?.exists()) setStock(snapS.data().items || []);
+      setLoading(false);
+    });
+  }, []);
+
+  // Autoguardado: la próxima vez arrancás con tu último tupper cargado ("mi tupper base")
+  useEffect(() => {
+    if (loading || !firebaseOk) return;
+    const t = setTimeout(() => {
+      setDoc(doc(db, vpPrepararTuppersPath()), {
+        componentes, nTuppers: parseInt(nTuppers)||1, aceite: planNum(aceite)||0, misFactores, fijas, reparto,
+      }).catch(()=>{});
+    }, 700);
+    return () => clearTimeout(t);
+  }, [JSON.stringify(componentes), nTuppers, aceite, JSON.stringify(misFactores), JSON.stringify(fijas), reparto, loading]);
+
+  const fmt  = n => (n==null||isNaN(n)) ? "–" : n.toLocaleString("es-AR",{maximumFractionDigits:0});
+  const fmt1 = n => (n==null||isNaN(n)) ? "–" : n.toLocaleString("es-AR",{maximumFractionDigits:1});
+  const N = Math.max(1, parseInt(nTuppers) || 1);
+  const cdasAceite = Math.max(0, planNum(aceite) || 0);
+  const claveComp = c => vpNormalizarNombre(c.nombre || "componente");
+
+  // ── Stock: buscar lo que hay de cada ingrediente (en gramos) ─────────────────
+  function enStock(nombre) {
+    const key = vpNormalizarNombre(nombre||"");
+    if (!key) return null;
+    const base = key.split(" (")[0];
+    const it = stock.find(s => vpNormalizarNombre(s.nombre)===key)
+      || stock.find(s => { const sn = vpNormalizarNombre(s.nombre); return sn.includes(base) || base.includes(sn); });
+    if (!it) return null;
+    const g = (it.unidad==="kg"||it.unidad==="lts") ? (it.cantidad||0)*1000 : null;
+    return { item: it, gramos: g };
+  }
+
+  // ── Cálculo por componente ───────────────────────────────────────────────────
+  function calcularComponente(c) {
+    const ings = c.ingredientes.map(i => ({ ...i, g: planNum(i.crudo) || 0 }));
+    const crudoTotal = ings.reduce((a,i)=>a+i.g, 0);
+    const faltan = [];
+    const macros = ings.reduce((acc,i) => {
+      if (!i.g || !i.nombre?.trim()) return acc;
+      const m = vpMacrosCrudo(i.nombre, i.g);
+      if (!m) { faltan.push(i.nombre); return acc; }
+      return { kcal:acc.kcal+m.kcal, carbs:acc.carbs+m.carbs, prot:acc.prot+m.prot, grasas:acc.grasas+m.grasas };
+    }, { kcal:0, carbs:0, prot:0, grasas:0 });
+    const cocidoEstimado = ings.reduce((a,i)=>a + i.g*vpFactorCoccion(i.nombre), 0);
+    const factorGuardado = misFactores[claveComp(c)];
+    const cocidoReal = planNum(c.cocido);
+    const pesado = !!(cocidoReal && cocidoReal > 0);
+    const cocidoTotal = pesado ? cocidoReal
+      : (factorGuardado ? crudoTotal*factorGuardado : cocidoEstimado);
+    const factor = crudoTotal > 0 ? cocidoTotal / crudoTotal : (factorGuardado || 0.85);
+    return { ings, crudoTotal, macros, faltan, cocidoTotal, factor, pesado, usaMiFactor: !pesado && !!factorGuardado };
+  }
+  const calc = componentes.map(calcularComponente);
+
+  const aceiteMacros = { kcal: 88*cdasAceite, carbs:0, prot:0, grasas: 10*cdasAceite }; // 1 cda ≈ 10 g
+  const sumar = (a,b) => ({ kcal:a.kcal+b.kcal, carbs:a.carbs+b.carbs, prot:a.prot+b.prot, grasas:a.grasas+b.grasas });
+  const cero = { kcal:0, carbs:0, prot:0, grasas:0 };
+  const faltanEnTabla = [...new Set(calc.flatMap(r=>r.faltan))];
+  const fijasTot = fijas.reduce((acc,f)=>sumar(acc,{ kcal:planNum(f.kcal)||0, prot:planNum(f.prot)||0, carbs:planNum(f.carbs)||0, grasas:planNum(f.grasas)||0 }), cero);
+
+  // ── Objetivo por comida de fuente: (objetivo del día − comidas fijas) ÷ almuerzo/cena ──
+  let objetivo = null, objetivoDia = null, comidasTupper = 0;
+  if (plan) {
+    const perfil = plan.perfil;
+    const deFuente = vpPrepComidasFuente(plan.reparto);
+    comidasTupper = deFuente.length;
+    if (deFuente.length) {
+      const n = deFuente.length;
+      const resto = k => Math.max(0, (planNum(perfil[k])||0) - fijasTot[k]) / n;
+      objetivo = { kcal:resto("kcal"), carbs:resto("carbs"), prot:resto("prot"), grasas:resto("grasas") };
+    }
+    objetivoDia = { kcal: planNum(perfil.kcal)||0, prot: planNum(perfil.prot)||0, carbs: planNum(perfil.carbs)||0, grasas: planNum(perfil.grasas)||0 };
+  }
+
+  // ── Cuánto servirte de cada fuente ──────────────────────────────────────────
+  // Por gramo COCIDO de cada fuente (los macros salen del crudo, repartidos en lo cocido)
+  const porGramo = calc.map(r => r.cocidoTotal > 0
+    ? { kcal:r.macros.kcal/r.cocidoTotal, prot:r.macros.prot/r.cocidoTotal, carbs:r.macros.carbs/r.cocidoTotal, grasas:r.macros.grasas/r.cocidoTotal }
+    : cero);
+  // Tipo de fuente: proteica, de carbos o verdura (casi sin calorías, va "libre")
+  const tipos = porGramo.map((m,i) => {
+    if (!calc[i].cocidoTotal || !m.kcal) return "verdura";
+    if (m.prot*4 >= 0.45*m.kcal) return "prot";
+    if (m.kcal*100 < 40) return "verdura";
+    return "carbs";
+  });
+  const parejo = calc.map(r => r.cocidoTotal / N);
+  // Porción según tu objetivo: la fuente proteica cubre la proteína que falta, la de carbos
+  // los carbos que faltan; la verdura se reparte pareja en las porciones que dura la proteína.
+  let ideal = [...parejo];
+  if (objetivo) {
+    for (let it = 0; it < 6; it++) {
+      const aporte = (k, filtro) => ideal.reduce((a,g,i)=> filtro(i) ? a + porGramo[i][k]*g : a, 0);
+      const ajustar = (tipo, k) => {
+        const idx = tipos.map((t,i)=>t===tipo?i:-1).filter(i=>i>=0 && calc[i].cocidoTotal>0);
+        if (!idx.length) return;
+        const falta = objetivo[k] - aporte(k, i => !idx.includes(i));
+        const base = idx.reduce((a,i)=>a + porGramo[i][k]*calc[i].cocidoTotal, 0);
+        if (base <= 0) return;
+        const frac = Math.max(0, falta) / base; // misma fracción de cada fuente de ese tipo
+        idx.forEach(i => { ideal[i] = frac * calc[i].cocidoTotal; });
+      };
+      ajustar("prot", "prot");
+      ajustar("carbs", "carbs");
+      const durProt = tipos.map((t,i)=> t==="prot" && ideal[i]>0 ? calc[i].cocidoTotal/ideal[i] : null).filter(x=>x);
+      const dur = durProt.length ? Math.min(...durProt) : N;
+      tipos.forEach((t,i) => { if (t==="verdura") ideal[i] = calc[i].cocidoTotal / Math.max(1, dur); });
+    }
+  }
+  const usarObjetivo = reparto === "objetivo" && !!objetivo;
+  const porcion = usarObjetivo ? ideal : parejo;
+  const duraciones = calc.map((r,i) => porcion[i] > 0 ? r.cocidoTotal / porcion[i] : null);
+  const durNoVerdura = duraciones.filter((d,i) => d && tipos[i] !== "verdura");
+  const porcionesLote = usarObjetivo ? Math.max(1, Math.floor(durNoVerdura.length ? Math.min(...durNoVerdura) : N)) : N;
+  const porTupper = sumar(porGramo.reduce((acc,m,i)=>sumar(acc,{ kcal:m.kcal*porcion[i], prot:m.prot*porcion[i], carbs:m.carbs*porcion[i], grasas:m.grasas*porcion[i] }), cero), aceiteMacros);
+
+  // ── Pasar el objetivo sugerido + comidas fijas al Winter Arc ────────────────
+  async function actualizarWinterArc() {
+    const est = await planCargarEstado();
+    const obj = VP_PREP_OBJ_SUGERIDO;
+    est.perfil = { ...est.perfil, kcal:obj.kcal, prot:obj.prot, carbs:obj.carbs, grasas:obj.grasas };
+    const pct = f => Math.round(((planNum(f?.kcal)||0) / obj.kcal) * 1000) / 10;
+    const viejo = id => (est.reparto||[]).find(r => r.id === id) || {};
+    const des = fijas.find(f=>f.id==="desayuno"), col = fijas.find(f=>f.id==="colacion");
+    const resto = Math.max(0, 100 - pct(des) - pct(col));
+    est.reparto = [
+      { ...viejo("desayuno"), id:"desayuno", label:viejo("desayuno").label||"Desayuno", hora:viejo("desayuno").hora||"07:30", pct:pct(des), nota:(des?.texto||"").replace(/^Desayuno:\s*/,"") },
+      ...(col ? [{ ...viejo("colacion"), id:"colacion", label:"Media mañana", hora:viejo("colacion").hora||"10:30", pct:pct(col), nota:(col.texto||"").replace(/^Media mañana:\s*/,"") }] : []),
+      { ...viejo("tupper1"), id:"tupper1", label:viejo("tupper1").label||"Almuerzo (fuente)", hora:viejo("tupper1").hora||"13:00", pct:Math.round(resto*5)/10, nota:"Servido de las fuentes: proteína + papa/zanahoria + verdes" },
+      { ...viejo("tupper2"), id:"tupper2", label:viejo("tupper2").label||"Cena (fuente)", hora:viejo("tupper2").hora||"20:30", pct:Math.round(resto*5)/10, nota:"Servido de las fuentes: proteína + papa/zanahoria + verdes" },
+    ];
+    await planGuardarEstado(est);
+    setPlan(est);
+    setAvisoPlan(`✓ Winter Arc actualizado: ${fmt(obj.kcal)} kcal · ${obj.prot} P · ${obj.carbs} C · ${obj.grasas} G, con desayuno y media mañana en el reparto.`);
+  }
+
+  // ── Edición ─────────────────────────────────────────────────────────────────
+  const updComp = (ci, fn) => setComponentes(cs => cs.map((c,j)=> j===ci ? fn({ ...c, ingredientes:[...c.ingredientes] }) : c));
+  const updIng  = (ci, ii, campo, v) => updComp(ci, c => { c.ingredientes[ii] = { ...c.ingredientes[ii], [campo]: v }; return c; });
+
+  // ── Guardar: descuenta del stock + crea el lote de tuppers preparados ───────
+  async function guardarLote() {
+    if (guardando) return;
+    setGuardando(true);
+    const nombre = nombreLote.trim() || `Fuentes ${new Date().toLocaleDateString("es-AR",{day:"numeric",month:"numeric"})}`;
+    const ingredientesPorTupper = calc.map((r,i) => ({
+      nombre: componentes[i].nombre || `Componente ${i+1}`,
+      cantidad: Math.round(porcion[i] || 0), unidad: "g",
+    })).filter(x => x.cantidad > 0);
+    if (cdasAceite > 0) ingredientesPorTupper.push({ nombre:"Aceite de oliva al servir", cantidad: cdasAceite, unidad:"cda" });
+    // Factores reales aprendidos
+    const nuevosFactores = { ...misFactores };
+    calc.forEach((r,i) => { if (r.pesado && r.crudoTotal > 0) nuevosFactores[claveComp(componentes[i])] = +r.factor.toFixed(2); });
+    setMisFactores(nuevosFactores);
+    let descontados = 0;
+    if (firebaseOk) {
+      try {
+        if (descontar) {
+          const snapS = await getDoc(doc(db, vpStockPath()));
+          let items = snapS.exists() ? snapS.data().items || [] : [];
+          calc.forEach(r => r.ings.forEach(ing => {
+            if (!ing.g) return;
+            const hit = enStock(ing.nombre);
+            if (!hit || hit.gramos == null) return;
+            items = items.map(s => s.id===hit.item.id || (s===hit.item)
+              ? { ...s, cantidad: Math.max(0, +(((s.cantidad||0) - ing.g/1000)).toFixed(3)), actualizado: Date.now() } : s);
+            descontados++;
+          }));
+          await setDoc(doc(db, vpStockPath()), { items });
+          setStock(items);
+        }
+        const snapT = await getDoc(doc(db, vpTuppersPreparadosPath()));
+        const prev = snapT.exists() ? snapT.data().items || [] : [];
+        const lote = {
+          id: `${Date.now()}_${Math.random().toString(36).slice(2,6)}`,
+          recetaNombre: nombre, porciones: porcionesLote, cantTuppers: porcionesLote,
+          nutricionPorTupper: {
+            kcal: Math.round(porTupper.kcal), carbs: Math.round(porTupper.carbs),
+            prot: Math.round(porTupper.prot), grasas: Math.round(porTupper.grasas),
+          },
+          ingredientesPorTupper, fecha: Date.now(), consumidos: 0, origen: "preparar",
+        };
+        await setDoc(doc(db, vpTuppersPreparadosPath()), { items: [...prev, lote] });
+      } catch(e) {}
+    }
+    // Para la próxima: queda el mismo tupper base, sin los pesos cocidos de hoy
+    setComponentes(cs => cs.map(c => ({ ...c, cocido:"" })));
+    setGuardado(`✓ "${nombre}" guardado: ${porcionesLote} porcion${porcionesLote>1?"es":""}${descontar ? ` · ${descontados} ingrediente${descontados!==1?"s":""} descontado${descontados!==1?"s":""} del Stock` : ""}. Cada vez que te sirvas, marcalo en Nutrición del día.`);
+    setNombreLote("");
+    setGuardando(false);
+  }
+
+  // ── Planificar compra: de "g cocido por tupper" a "cuánto comprar crudo" ─────
+  const compra = componentes.map((c,i) => {
+    const r = calc[i];
+    const objG = planNum(c.objetivo) ?? (porcion[i] > 0 ? Math.round(porcion[i]) : 0);
+    const factor = r.pesado ? r.factor : misFactores[claveComp(c)] || (r.crudoTotal > 0
+      ? r.ings.reduce((a,x)=>a + x.g*vpFactorCoccion(x.nombre),0) / r.crudoTotal
+      : vpFactorCoccion(c.ingredientes[0]?.nombre));
+    const crudoNecesario = factor > 0 ? (objG * N) / factor : 0;
+    const conNombre = r.ings.filter(x => x.nombre?.trim());
+    const totalProp = conNombre.reduce((a,x)=>a+x.g,0);
+    const items = conNombre.map(x => {
+      const share = totalProp > 0 ? x.g/totalProp : 1/conNombre.length;
+      const g = crudoNecesario * share;
+      const st = enStock(x.nombre);
+      const tengo = st?.gramos ?? null;
+      return { nombre:x.nombre, g, tengo, falta: tengo==null ? g : Math.max(0, g - tengo) };
+    });
+    const macros = items.reduce((acc,x)=>{ const m = vpMacrosCrudo(x.nombre, x.g); return m ? sumar(acc,m) : acc; }, cero);
+    return { objG, factor, crudoNecesario, items, macros, usaMiFactor: r.pesado || !!misFactores[claveComp(c)] };
+  });
+  const compraPorTupper = sumar(compra.reduce((acc,c)=>sumar(acc,{ kcal:c.macros.kcal/N, carbs:c.macros.carbs/N, prot:c.macros.prot/N, grasas:c.macros.grasas/N }), cero), aceiteMacros);
+  function usarCantidadesCompra() {
+    setComponentes(cs => cs.map((c,i) => {
+      const comp = compra[i];
+      let k = 0;
+      return { ...c, cocido:"", ingredientes: c.ingredientes.map(ing => {
+        if (!ing.nombre?.trim()) return ing;
+        const it = comp.items[k++];
+        return { ...ing, crudo: it ? String(Math.round(it.g)) : ing.crudo };
+      }) };
+    }));
+    setModo("cocinar");
+    window.scrollTo?.(0,0);
+  }
+
+  // ── Piezas visuales ─────────────────────────────────────────────────────────
+  const caja = (titulo, children, extra={}) => (
+    <div style={{border:`1px solid ${G.border}`,borderRadius:6,padding:"12px",background:G.surf,marginBottom:12,...extra}}>
+      {titulo && <div style={{fontSize:10,color:G.gold,letterSpacing:2,marginBottom:10,fontFamily:"'Courier New',monospace",fontWeight:700}}>{titulo}</div>}
+      {children}
+    </div>
+  );
+  const inp = { ...S.inp(false), fontSize:16, padding:"9px 10px" }; // 16px evita el zoom de iOS
+  const btnSec = { padding:"10px 8px", borderRadius:4, border:`1px solid ${G.border}`, background:G.surf2, color:G.textSec,
+    fontSize:12, fontWeight:600, cursor:"pointer", touchAction:"manipulation", WebkitTapHighlightColor:"transparent" };
+  const stepper = (valor, setValor, min=0) => (
+    <div style={{display:"flex",alignItems:"center",gap:8}}>
+      <button onClick={()=>setValor(String(Math.max(min,(planNum(valor)||0)-1)))} style={{...btnSec,width:42,height:42,fontSize:20,padding:0}}>−</button>
+      <input value={valor} onChange={e=>setValor(e.target.value)} inputMode="numeric"
+        style={{...inp,width:64,textAlign:"center",fontSize:20,fontWeight:700,color:G.gold}}/>
+      <button onClick={()=>setValor(String((planNum(valor)||0)+1))} style={{...btnSec,width:42,height:42,fontSize:20,padding:0}}>+</button>
+    </div>
+  );
+  const sugerencia = {
+    prot:   "más pollo o carne (+50 g cocido ≈ +16 g prot), o 2 claras",
+    carbs:  "más papa (+100 g cocida ≈ +19 g carbo) o ~150 g de arroz cocido",
+    grasas: "1 cda de aceite de oliva al servir (≈ 10 g de grasa) o ¼ palta",
+  };
+  function barrasMacros(m, obj) {
+    return [["kcal","Calorías",""],["prot","Proteína","g"],["carbs","Carbohidratos","g"],["grasas","Grasas","g"]].map(([k,l,u]) => {
+      const val = m[k], o = obj?.[k];
+      const pct = o ? (val/o)*100 : 0;
+      const ok = !o || pct >= 85;
+      const alto = o && pct > 125;
+      const color = !o ? G.gold : alto ? "#D4A35C" : ok ? "#7AB85A" : "#C9724C";
+      return (
+        <div key={k} style={{marginBottom:9}}>
+          <div style={{display:"flex",justifyContent:"space-between",fontSize:12,marginBottom:3}}>
+            <span style={{color:G.text}}>{l}</span>
+            <span style={{color:G.textSec}}><strong style={{color}}>{fmt(val)}{u}</strong>{o ? ` / ${fmt(o)}${u}` : ""}</span>
+          </div>
+          {o ? <PlanBarra pct={pct} color={color} alto={5}/> : null}
+          {o && !ok && k!=="kcal" && (
+            <div style={{fontSize:11,color:"#C9724C",marginTop:3}}>Faltan {fmt(o-val)}{u}: sumá {sugerencia[k]}.</div>
+          )}
+        </div>
+      );
+    });
+  }
+  function resumenDia(m) {
+    if (!objetivoDia?.kcal || !comidasTupper) return null;
+    const kcalTuppers = m.kcal * comidasTupper;
+    const kcalDesayuno = fijasTot.kcal;
+    const totalDia = kcalTuppers + kcalDesayuno;
+    const pct = totalDia / objetivoDia.kcal;
+    const msg = pct < 0.8
+      ? "Quedás muy por debajo de tu objetivo diario: es un déficit demasiado grande para entrenar CrossFit (menos energía y riesgo de perder músculo). Sumá carbos y algo de grasa."
+      : pct > 1.1 ? "Te pasás de tu objetivo diario: para estar en déficit, bajá un poco los carbos o la grasa."
+      : "✓ Quedás cerca de tu objetivo diario, que ya tiene el déficit contemplado.";
+    return (
+      <div style={{fontSize:11,color:pct<0.8||pct>1.1?"#C9724C":"#7AB85A",lineHeight:1.5,marginTop:6,borderTop:`1px solid ${G.border}`,paddingTop:8}}>
+        Día completo: {comidasTupper} comida{comidasTupper>1?"s":""} de fuente ({fmt(kcalTuppers)} kcal) + desayuno y media mañana ({fmt(kcalDesayuno)}) ≈ <strong>{fmt(totalDia)} kcal</strong> de {fmt(objetivoDia.kcal)} objetivo. {msg}
+      </div>
+    );
+  }
+
+  if (loading) {
+    return <div style={{minHeight:"100vh",background:G.bg,color:G.textDim,display:"flex",alignItems:"center",justifyContent:"center",
+      fontFamily:"'Courier New',monospace",letterSpacing:2,fontSize:11}}>CARGANDO...</div>;
+  }
+
+  const listaNombres = [...new Set([
+    ...stock.filter(s => VP_SECTORES_ALIMENTO.includes(s.sector) || !s.sector).map(s=>s.nombre),
+    ...(vpTablaNutricionalCache || VP_TABLA_NUTRICIONAL_SEED).map(a=>a.nombre),
+  ])];
+
+  return (
+    <div style={{minHeight:"100vh",background:G.bg,fontFamily:"system-ui,sans-serif",color:G.text,
+      padding:"20px 14px 64px",maxWidth:430,margin:"0 auto"}}>
+      <datalist id="vp-prep-ingredientes">{listaNombres.map(n => <option key={n} value={n}/>)}</datalist>
+
+      <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:14}}>
+        <button onClick={onBack} style={S.btn(false,false)}>← Volver</button>
+        <div style={{marginLeft:"auto",display:"flex",gap:6}}>
+          <button onClick={onAbrirStock} style={S.btn(false,false)}>📦 Stock</button>
+          <button onClick={onAbrirTabla} style={S.btn(false,false)}>📊 Tabla</button>
+        </div>
+      </div>
+      <div style={{textAlign:"center",marginBottom:14}}>
+        <div style={{fontSize:28}}>🍱</div>
+        <div style={{fontSize:15,fontWeight:700,letterSpacing:1,fontFamily:"'Courier New',monospace"}}>COCINA Y PORCIONES</div>
+        <div style={{fontSize:11,color:G.textSec,marginTop:4}}>Compra → cocción en fuentes → cuánto servirte en cada comida</div>
+      </div>
+
+      <div style={{display:"flex",gap:6,marginBottom:14}}>
+        {[["cocinar","🍳 Cocinar y repartir"],["compra","🛒 Planificar compra"]].map(([id,l]) => (
+          <button key={id} onClick={()=>setModo(id)}
+            style={{...btnSec,flex:1,...(modo===id?{background:G.goldDim,color:G.gold,border:`1px solid ${G.goldMid}`}:{})}}>{l}</button>
+        ))}
+      </div>
+
+      {guardado && (
+        <div style={{border:`1px solid #5C8A4A66`,background:G.okBg,color:"#7AB85A",borderRadius:6,padding:"10px 12px",fontSize:12,marginBottom:12,lineHeight:1.5}}>
+          {guardado}
+          <div onClick={()=>setGuardado(null)} style={{fontSize:11,color:G.textSec,marginTop:4,textDecoration:"underline",cursor:"pointer"}}>cerrar</div>
+        </div>
+      )}
+
+      {caja("🎯 OBJETIVO DIARIO", (<>
+        {objetivoDia ? (
+          <div style={{fontSize:12,color:G.text}}>
+            Winter Arc: <strong>{fmt(objetivoDia.kcal)} kcal</strong> · {fmt(objetivoDia.prot)} P · {fmt(objetivoDia.carbs)} C · {fmt(objetivoDia.grasas)} G
+          </div>
+        ) : <div style={{fontSize:11,color:G.textSec}}>Cargando tu Winter Arc…</div>}
+        {objetivoDia && (objetivoDia.kcal !== VP_PREP_OBJ_SUGERIDO.kcal || objetivoDia.prot !== VP_PREP_OBJ_SUGERIDO.prot
+          || objetivoDia.carbs !== VP_PREP_OBJ_SUGERIDO.carbs || objetivoDia.grasas !== VP_PREP_OBJ_SUGERIDO.grasas
+          || !(plan?.reparto||[]).some(r=>r.id==="colacion")) && (
+          <button onClick={actualizarWinterArc} style={{...btnSec,width:"100%",marginTop:8,color:G.gold,border:`1px solid ${G.goldMid}`,background:G.goldDim}}>
+            Pasar al Winter Arc el objetivo sugerido: {fmt(VP_PREP_OBJ_SUGERIDO.kcal)} kcal · {VP_PREP_OBJ_SUGERIDO.prot} P · {VP_PREP_OBJ_SUGERIDO.carbs} C · {VP_PREP_OBJ_SUGERIDO.grasas} G + desayuno y media mañana
+          </button>
+        )}
+        {avisoPlan && <div style={{fontSize:11,color:"#7AB85A",marginTop:8}}>{avisoPlan}</div>}
+      </>))}
+
+      {caja("🍳 COMIDAS FIJAS DE TODOS LOS DÍAS", (<>
+        {fijas.map((f, fi) => (
+          <div key={f.id||fi} style={{marginBottom:8,paddingBottom:8,borderBottom:fi<fijas.length-1?`1px solid ${G.border}`:"none"}}>
+            <div onClick={()=>setEditFija(editFija===fi?null:fi)} style={{cursor:"pointer"}}>
+              <div style={{fontSize:12,color:G.text}}>{f.texto}</div>
+              <div style={{fontSize:11,color:G.textSec,marginTop:3}}>
+                ≈ {fmt(planNum(f.kcal))} kcal · {fmt(planNum(f.prot))} P · {fmt(planNum(f.carbs))} C · {fmt(planNum(f.grasas))} G
+                <span style={{color:G.gold,textDecoration:"underline",marginLeft:6}}>{editFija===fi?"listo":"editar"}</span>
+              </div>
+            </div>
+            {editFija===fi && (
+              <div style={{marginTop:8}}>
+                <input value={f.texto} onChange={e=>setFijas(fs=>fs.map((x,j)=>j===fi?{...x,texto:e.target.value}:x))} style={{...inp,marginBottom:6}}/>
+                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr 1fr",gap:4}}>
+                  {[["kcal","kcal"],["prot","prot g"],["carbs","carbo g"],["grasas","grasa g"]].map(([k,l]) => (
+                    <label key={k} style={{fontSize:10,color:G.textSec}}>{l}
+                      <input value={f[k]} onChange={e=>setFijas(fs=>fs.map((x,j)=>j===fi?{...x,[k]:e.target.value}:x))} inputMode="decimal" style={{...inp,padding:"7px 6px",textAlign:"center"}}/>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        ))}
+        <div style={{fontSize:10,color:G.textDim}}>Total fijo: {fmt(fijasTot.kcal)} kcal · {fmt(fijasTot.prot)} P. Se descuenta del objetivo y el resto se reparte entre almuerzo y cena.</div>
+      </>))}
+
+      {(modo === "compra" || reparto === "iguales") && caja(modo==="compra" ? "¿PARA CUÁNTAS COMIDAS COMPRÁS?" : "¿EN CUÁNTAS PORCIONES LO DIVIDÍS?", (
+        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:10}}>
+          {stepper(nTuppers, setNTuppers, 1)}
+          <div style={{fontSize:11,color:G.textSec,textAlign:"right",flex:1}}>
+            {comidasTupper ? `${comidasTupper} comidas de fuente por día → ${fmt1(N/comidasTupper)} día${N/comidasTupper!==1?"s":""}` : ""}
+          </div>
+        </div>
+      ))}
+
+      {modo === "cocinar" ? (<>
+        {/* 1) INGREDIENTES + 2) COCCIÓN por componente */}
+        <div style={{fontSize:10,color:G.textSec,marginBottom:8,lineHeight:1.5}}>
+          <strong style={{color:G.gold}}>1)</strong> Cargá lo que vas a cocinar en <strong>crudo</strong>, agrupado como lo cocinás (cada olla/fuente = un componente).
+          {" "}<strong style={{color:G.gold}}>2)</strong> Cuando esté listo, pesá cada componente <strong>cocido</strong> (tarando la olla) y anotalo.
+        </div>
+        {componentes.map((c, ci) => {
+          const r = calc[ci];
+          return (
+            <div key={c.id} style={{border:`1px solid ${G.goldMid}`,borderRadius:6,padding:"12px",background:G.surf,marginBottom:12}}>
+              <div style={{display:"flex",gap:6,alignItems:"center",marginBottom:8}}>
+                <input value={c.nombre} onChange={e=>updComp(ci, x=>({...x,nombre:e.target.value}))} placeholder="Nombre (ej: Pollo)"
+                  style={{...inp,fontWeight:700,color:G.gold}}/>
+                {componentes.length > 1 && (
+                  <button onClick={()=>setComponentes(cs=>cs.filter((_,j)=>j!==ci))} style={{...btnSec,padding:"9px 10px"}} title="Quitar componente">✕</button>
+                )}
+              </div>
+              {c.ingredientes.map((ing, ii) => {
+                const st = enStock(ing.nombre);
+                const g = planNum(ing.crudo) || 0;
+                return (
+                  <div key={ii} style={{marginBottom:8}}>
+                    <div style={{display:"flex",gap:6}}>
+                      <input list="vp-prep-ingredientes" value={ing.nombre} onChange={e=>updIng(ci,ii,"nombre",e.target.value)}
+                        placeholder="Ingrediente" style={{...inp,flex:1,minWidth:0}}/>
+                      <div style={{display:"flex",alignItems:"center",gap:3,width:96,flexShrink:0}}>
+                        <input value={ing.crudo} onChange={e=>updIng(ci,ii,"crudo",e.target.value)} inputMode="decimal" placeholder="0"
+                          style={{...inp,textAlign:"right"}}/>
+                        <span style={{fontSize:11,color:G.textDim}}>g</span>
+                      </div>
+                      {c.ingredientes.length > 1 && (
+                        <button onClick={()=>updComp(ci, x=>{ x.ingredientes = x.ingredientes.filter((_,j)=>j!==ii); return x; })}
+                          style={{background:"none",border:"none",color:G.textDim,fontSize:16,cursor:"pointer",padding:"0 4px"}}>✕</button>
+                      )}
+                    </div>
+                    {st && (
+                      <div style={{fontSize:10,marginTop:3,color: st.gramos!=null && g > st.gramos ? "#C9724C" : G.textSec}}>
+                        📦 En stock: {st.gramos!=null ? `${fmt(st.gramos)} g` : `${fmt1(st.item.cantidad)} ${st.item.unidad}`}
+                        {st.gramos!=null && g > st.gramos ? ` · te faltan ${fmt(g-st.gramos)} g` : ""}
+                        {st.gramos!=null && !g ? (
+                          <span onClick={()=>updIng(ci,ii,"crudo",String(Math.round(st.gramos)))} style={{color:G.gold,textDecoration:"underline",cursor:"pointer",marginLeft:6}}>usar todo</span>
+                        ) : null}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              <button onClick={()=>updComp(ci, x=>{ x.ingredientes.push({nombre:"",crudo:""}); return x; })}
+                style={{...btnSec,width:"100%",marginBottom:10,fontSize:11}}>+ ingrediente a este componente</button>
+
+              <div style={{background:G.surf2,borderRadius:4,padding:"10px"}}>
+                <div style={{fontSize:11,color:G.textSec,marginBottom:6}}>
+                  Crudo total: <strong style={{color:G.text}}>{fmt(r.crudoTotal)} g</strong>
+                </div>
+                <div style={{display:"flex",alignItems:"center",gap:6}}>
+                  <span style={{fontSize:12,color:G.text,flexShrink:0}}>⚖️ Pesó cocido</span>
+                  <input value={c.cocido} onChange={e=>updComp(ci, x=>({...x,cocido:e.target.value}))} inputMode="decimal"
+                    placeholder={r.crudoTotal ? `≈ ${fmt(r.cocidoTotal)}` : "g"} style={{...inp,textAlign:"right"}}/>
+                  <span style={{fontSize:11,color:G.textDim}}>g</span>
+                </div>
+                <div style={{fontSize:10,color:G.textDim,marginTop:4}}>
+                  {r.pesado ? `Factor real ×${r.factor.toLocaleString("es-AR",{maximumFractionDigits:2})} (se guarda para la próxima)`
+                    : r.usaMiFactor ? `Sin pesar: estimado con tu factor de la última vez (×${r.factor.toLocaleString("es-AR",{maximumFractionDigits:2})})`
+                    : r.crudoTotal ? `Sin pesar: estimado con factores típicos (×${r.factor.toLocaleString("es-AR",{maximumFractionDigits:2})})` : ""}
+                </div>
+              </div>
+            </div>
+          );
+        })}
+        <button onClick={()=>setComponentes(cs=>[...cs,{ id:`c${Date.now()}`, nombre:"", ingredientes:[{nombre:"",crudo:""}], cocido:"", objetivo:"" }])}
+          style={{...btnSec,width:"100%",marginBottom:14}}>+ Componente (otra olla / fuente)</button>
+
+        {/* 3) REPARTO */}
+        <div style={{border:`1px solid ${G.gold}`,borderRadius:6,padding:"14px",background:G.goldDim,marginBottom:12}}>
+          <div style={{fontSize:10,color:G.gold,letterSpacing:2,marginBottom:10,fontFamily:"'Courier New',monospace",fontWeight:700}}>
+            3) CADA VEZ QUE TE SERVÍS (ALMUERZO O CENA)
+          </div>
+          <div style={{display:"flex",gap:6,marginBottom:8}}>
+            {[["objetivo","🎯 Según mi objetivo"],["iguales","➗ Partes iguales"]].map(([id,l]) => (
+              <button key={id} onClick={()=>setReparto(id)}
+                style={{...btnSec,flex:1,fontSize:11,padding:"8px 4px",...(reparto===id?{background:G.gold,color:G.bg,border:`1px solid ${G.gold}`}:{})}}>{l}</button>
+            ))}
+          </div>
+          {reparto==="objetivo" && !objetivo && <div style={{fontSize:11,color:G.textSec}}>Necesito tu objetivo del Winter Arc para calcular esto.</div>}
+          {calc.map((r,i) => r.crudoTotal > 0 && (
+            <div key={i} style={{display:"flex",justifyContent:"space-between",alignItems:"baseline",padding:"8px 0",
+              borderBottom:`1px solid ${G.goldMid}`}}>
+              <div>
+                <div style={{fontSize:14,color:G.text}}>{componentes[i].nombre || `Componente ${i+1}`}</div>
+                <div style={{fontSize:10,color:G.textSec}}>
+                  {r.pesado ? "fuente pesada" : "estimado"} · {tipos[i]==="verdura" ? "verdura (libre)" : tipos[i]==="prot" ? "proteína" : "carbos"}
+                  {duraciones[i] ? ` · la fuente da ${fmt1(duraciones[i])} porciones` : ""}
+                </div>
+              </div>
+              <div style={{fontSize:24,fontWeight:800,color:r.pesado?"#7AB85A":G.gold}}>
+                {fmt(porcion[i])} <span style={{fontSize:13,fontWeight:600}}>g</span>
+              </div>
+            </div>
+          ))}
+          <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:8,paddingTop:10}}>
+            <div style={{fontSize:12,color:G.text}}>🫒 Aceite de oliva al servir<div style={{fontSize:10,color:G.textSec}}>cucharadas por porción</div></div>
+            {stepper(aceite, setAceite, 0)}
+          </div>
+          {usarObjetivo && (
+            <div style={{fontSize:10,color:G.textSec,marginTop:8,lineHeight:1.5}}>
+              La proteína y los carbos se calculan para llegar a tu objetivo de cada comida. La verdura se reparte pareja: comé lo que te pida el cuerpo.
+            </div>
+          )}
+          {calc.some(r=>r.crudoTotal>0 && !r.pesado) && (
+            <div style={{fontSize:10,color:G.textSec,marginTop:8}}>Los valores en dorado son estimados: cuando peses lo cocido quedan exactos (en verde).</div>
+          )}
+        </div>
+
+        {caja("MACROS DE CADA PORCIÓN" + (objetivo ? " vs. TU OBJETIVO" : ""), (<>
+          {barrasMacros(porTupper, objetivo)}
+          {!objetivo && <div style={{fontSize:11,color:G.textSec}}>Configurá tus metas en ❄️ Winter Arc → METAS para comparar.</div>}
+          {resumenDia(porTupper)}
+          {faltanEnTabla.length > 0 && (
+            <div style={{fontSize:11,color:"#C9724C",marginTop:8}}>⚠ No están en tu 📊 Tabla y no suman: {faltanEnTabla.join(", ")}.</div>
+          )}
+          <div style={{fontSize:10,color:G.textDim,marginTop:8,lineHeight:1.5}}>
+            Se calcula sobre el peso crudo (cocinar cambia el agua, no los nutrientes). Orientativo: no reemplaza a un nutricionista.
+          </div>
+        </>))}
+
+        {/* 4) GUARDAR */}
+        {caja("4) GUARDAR LAS FUENTES", (<>
+          <input value={nombreLote} onChange={e=>setNombreLote(e.target.value)} placeholder="Nombre (ej: Fuentes semana 14/12)"
+            style={{...inp,marginBottom:8}}/>
+          <label style={{display:"flex",alignItems:"center",gap:8,fontSize:12,color:G.text,marginBottom:10}}>
+            <input type="checkbox" checked={descontar} onChange={e=>setDescontar(e.target.checked)} style={{width:18,height:18}}/>
+            Descontar los ingredientes del 📦 Stock
+          </label>
+          <button onClick={guardarLote} disabled={guardando || !calc.some(r=>r.crudoTotal>0)}
+            style={{width:"100%",padding:"14px",borderRadius:4,border:"none",background:G.gold,color:G.bg,
+              fontSize:14,fontWeight:800,letterSpacing:1,cursor:"pointer",opacity:guardando?0.6:1}}>
+            {guardando ? "GUARDANDO..." : `✓ LISTO: GUARDAR (${porcionesLote} PORCION${porcionesLote>1?"ES":""})`}
+          </button>
+          <div style={{fontSize:10,color:G.textDim,marginTop:6,textAlign:"center"}}>Aparecen en Nutrición del día: tocás "me serví una porción" cada vez que comés de las fuentes.</div>
+        </>))}
+      </>) : (<>
+        {/* PLANIFICAR COMPRA */}
+        <div style={{fontSize:11,color:G.textSec,marginBottom:10,lineHeight:1.5}}>
+          Poné cuántos gramos <strong>cocidos</strong> querés servirte de cada fuente por comida (arranca con tu porción ideal). Te digo cuánto comprar en <strong>crudo</strong>.
+          Si un componente es un mix, se respeta la proporción que cargaste en "Cocinar y repartir".
+        </div>
+        {componentes.map((c,ci) => {
+          const p = compra[ci];
+          return (
+            <div key={c.id} style={{border:`1px solid ${G.goldMid}`,borderRadius:6,padding:"12px",background:G.surf,marginBottom:10}}>
+              <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:8,marginBottom:8}}>
+                <div style={{fontSize:14,fontWeight:700,color:G.gold}}>{c.nombre || `Componente ${ci+1}`}</div>
+                <div style={{display:"flex",alignItems:"center",gap:4,width:130}}>
+                  <input value={c.objetivo ?? ""} onChange={e=>updComp(ci, x=>({...x,objetivo:e.target.value}))} inputMode="decimal"
+                    placeholder={String(p.objG||"")} style={{...inp,textAlign:"right"}}/>
+                  <span style={{fontSize:10,color:G.textDim,whiteSpace:"nowrap"}}>g/porción</span>
+                </div>
+              </div>
+              {p.items.map((it,k) => (
+                <div key={k} style={{display:"flex",justifyContent:"space-between",fontSize:12,padding:"4px 0"}}>
+                  <span style={{color:G.text}}>{it.nombre}</span>
+                  <span style={{textAlign:"right"}}>
+                    <strong style={{color:G.text}}>{it.g>=1000 ? `${fmt1(it.g/1000)} kg` : `${fmt(it.g)} g`}</strong>
+                    <div style={{fontSize:10,color: it.falta > 0 ? "#C9724C" : "#7AB85A"}}>
+                      {it.tengo==null ? "no figura en Stock" : it.falta > 0 ? `tenés ${fmt(it.tengo)} g · comprar ${fmt(it.falta)} g` : "✓ te alcanza el stock"}
+                    </div>
+                  </span>
+                </div>
+              ))}
+              <div style={{fontSize:10,color:G.textDim,marginTop:4}}>
+                {fmt(p.objG)} g × {N} = {fmt(p.objG*N)} g cocido ÷ factor ×{p.factor.toLocaleString("es-AR",{maximumFractionDigits:2})}{p.usaMiFactor?" (real)":" (típico)"} = {fmt(p.crudoNecesario)} g crudo
+              </div>
+            </div>
+          );
+        })}
+        {caja("MACROS DE CADA PORCIÓN" + (objetivo ? " vs. TU OBJETIVO" : ""), (<>
+          {barrasMacros(compraPorTupper, objetivo)}
+          {resumenDia(compraPorTupper)}
+        </>))}
+        <button onClick={usarCantidadesCompra}
+          style={{width:"100%",padding:"14px",borderRadius:4,border:"none",background:G.gold,color:G.bg,fontSize:13,fontWeight:800,cursor:"pointer"}}>
+          USAR ESTAS CANTIDADES PARA COCINAR →
+        </button>
+      </>)}
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
 // CALCULADORA DE OBJETIVO FIJO
 // Al revés de Cocina/Recetas: acá el objetivo por tupper NO se toca (es fijo, ya
 // calculado con déficit contemplado). Lo único que cambia es cuántos tuppers salen
@@ -3779,7 +4488,7 @@ function VpTablaNutricional({ onBack }) {
 // ═══════════════════════════════════════════════════════════════════════════════
 // PANTALLA DE SELECCIÓN — 5 PILARES
 // ═══════════════════════════════════════════════════════════════════════════════
-function VpSelector({ onSelect, onSelectHoy, onSelectCompras, onSelectLogros, onSelectPlan, onSelectFijos, onSelectFinanzas }) {
+function VpSelector({ onSelect, onSelectHoy, onSelectCompras, onSelectLogros, onSelectPlan, onSelectFijos, onSelectFinanzas, onSelectPreparar }) {
   const [codigo, setCodigo] = useState("");
   const [err, setErr]       = useState("");
   const [scores, setScores] = useState({});
@@ -3926,6 +4635,15 @@ function VpSelector({ onSelect, onSelectHoy, onSelectCompras, onSelectLogros, on
           </button>
         )}
       </div>
+
+      {onSelectPreparar && (
+        <button onClick={onSelectPreparar}
+          style={{width:"100%",padding:"12px 6px",marginTop:-12,marginBottom:20,background:G.surf,border:`1px solid ${G.goldMid}`,
+            borderRadius:4,color:G.gold,fontSize:10,letterSpacing:1,fontFamily:"'Courier New',monospace",fontWeight:700,
+            cursor:"pointer",touchAction:"manipulation",WebkitTapHighlightColor:"transparent"}}>
+          🍱 COCINA Y PORCIONES
+        </button>
+      )}
 
       {/* Gastos fijos del hogar — acceso + alerta de los días 5 */}
       {onSelectFijos && <GfTarjetaSelector onAbrir={onSelectFijos}/>}
@@ -5587,7 +6305,7 @@ function VpTuppersReales({ consumidosHoy, onConsumir }) {
               padding:"12px",background:G.goldDim,marginBottom:6}}>
               <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}>
                 <div style={{fontSize:13,fontWeight:600,color:G.text,textTransform:"capitalize"}}>{lote.recetaNombre}</div>
-                <div style={{fontSize:11,fontWeight:700,color:G.gold}}>{disponibles} disp.</div>
+                <div style={{fontSize:11,fontWeight:700,color:G.gold}}>{disponibles} {lote.origen==="preparar" ? `porcion${disponibles!==1?"es":""}` : "disp."}</div>
               </div>
               <div style={{display:"flex",gap:10,fontSize:10,color:G.textSec,marginBottom:8}}>
                 <span>{fmt(lote.nutricionPorTupper.kcal)} kcal</span>
@@ -5598,7 +6316,7 @@ function VpTuppersReales({ consumidosHoy, onConsumir }) {
               <div style={{fontSize:10,color:G.textDim,marginBottom:8}}>
                 {lote.ingredientesPorTupper.map((ing,i)=>(
                   <span key={i}>
-                    {ing.nombre} {fmt(ing.cantidad)}{VP_UNIDADES.find(u=>u.id===ing.unidad)?.label}
+                    {ing.nombre} {fmt(ing.cantidad)}{ing.unidad==="g" ? " g" : ing.unidad==="cda" ? " cda" : VP_UNIDADES.find(u=>u.id===ing.unidad)?.label}
                     {i<lote.ingredientesPorTupper.length-1?" · ":""}
                   </span>
                 ))}
@@ -5606,7 +6324,7 @@ function VpTuppersReales({ consumidosHoy, onConsumir }) {
               <button onClick={()=>marcarConsumido(lote)}
                 style={{width:"100%",padding:"7px",borderRadius:3,background:G.gold,
                   border:"none",color:G.bg,fontSize:11,fontWeight:700,cursor:"pointer"}}>
-                ✓ COMÍ ESTE TUPPER
+                {lote.origen==="preparar" ? "✓ ME SERVÍ UNA PORCIÓN" : "✓ COMÍ ESTE TUPPER"}
               </button>
             </div>
           );
@@ -5619,7 +6337,7 @@ function VpTuppersReales({ consumidosHoy, onConsumir }) {
 // ═══════════════════════════════════════════════════════════════════════════════
 // REGISTRO DIARIO DE UN PILAR
 // ═══════════════════════════════════════════════════════════════════════════════
-function VpPilarDia({ pilar, datos, onChange, onAbrirCocina, onAbrirStock, onAbrirTablaNutricional, onAbrirCalculadoraObjetivo, onAbrirHistorialFitness }) {
+function VpPilarDia({ pilar, datos, onChange, onAbrirCocina, onAbrirPreparar, onAbrirStock, onAbrirTablaNutricional, onAbrirCalculadoraObjetivo, onAbrirHistorialFitness }) {
   const [habitos, setHabitos] = useState(datos?.habitos || {});
   const [nota, setNota]       = useState(datos?.nota || "");
   // fitness extras
@@ -5885,6 +6603,15 @@ function VpPilarDia({ pilar, datos, onChange, onAbrirCocina, onAbrirStock, onAbr
       {/* ── NUTRICIÓN EXTRA ─────────────────────────────────────────────────── */}
       {pilar.esNutricion && (
         <>
+          {/* Flujo principal: compra → cocción → gramos cocidos por tupper */}
+          {onAbrirPreparar && (
+            <button onClick={()=>onAbrirPreparar()}
+              style={{width:"100%",padding:"14px 8px",borderRadius:4,marginBottom:8,
+                border:"none",background:G.gold,color:G.bg,fontSize:12,fontWeight:800,letterSpacing:1,cursor:"pointer",
+                touchAction:"manipulation",WebkitTapHighlightColor:"transparent"}}>
+              🍱 COCINA Y PORCIONES (compra → cocción → cuánto servirte)
+            </button>
+          )}
           {/* Accesos a Cocina / Recetas / Stock / Tabla nutricional */}
           <div style={{display:"flex",gap:6,marginBottom:8}}>
             <button onClick={()=>onAbrirCocina?.()}
@@ -5951,7 +6678,7 @@ function VpPilarDia({ pilar, datos, onChange, onAbrirCocina, onAbrirStock, onAbr
 // ═══════════════════════════════════════════════════════════════════════════════
 // DÍA COMPLETO — todos los pilares con tabs
 // ═══════════════════════════════════════════════════════════════════════════════
-function VpDayView({ mesId, wIdx, dIdx, pilarInicial, onBack, onAbrirCocina, onAbrirStock, onAbrirTablaNutricional, onAbrirCalculadoraObjetivo, onAbrirHistorialFitness }) {
+function VpDayView({ mesId, wIdx, dIdx, pilarInicial, onBack, onAbrirCocina, onAbrirPreparar, onAbrirStock, onAbrirTablaNutricional, onAbrirCalculadoraObjetivo, onAbrirHistorialFitness }) {
   const [pilarActivo, setPilarActivo] = useState(pilarInicial || "fe");
   const [datos, setDatos]             = useState({});
   const [loading, setLoading]         = useState(true);
@@ -6046,6 +6773,7 @@ function VpDayView({ mesId, wIdx, dIdx, pilarInicial, onBack, onAbrirCocina, onA
           datos={datos[pilarActivo]}
           onChange={d => guardar(pilarActivo, d)}
           onAbrirCocina={onAbrirCocina}
+          onAbrirPreparar={onAbrirPreparar}
           onAbrirStock={onAbrirStock}
           onAbrirTablaNutricional={onAbrirTablaNutricional}
           onAbrirCalculadoraObjetivo={onAbrirCalculadoraObjetivo}
@@ -6557,13 +7285,14 @@ const PLAN_DEFAULT = {
   perfil: {
     peso0: "", cintura0: "", cuello: 39, altura: 180,
     bfObjetivo: 10, aguaMl: 3500,
-    kcal: 2450, prot: 185, carbs: 235, grasas: 80,
+    kcal: 2400, prot: 180, carbs: 260, grasas: 70,
   },
   // Reparto del día (ajustable). pct = % de las kcal/macros diarias.
   reparto: [
-    { id:"desayuno", label:"Desayuno",       pct:20, hora:"07:30", nota:"Avena + leche + banana + huevos" },
-    { id:"tupper1",  label:"Tupper 1 (almuerzo)", pct:40, hora:"13:00", nota:"Proteína + carbo + verdura" },
-    { id:"tupper2",  label:"Tupper 2 (cena)",     pct:40, hora:"20:30", nota:"Proteína + carbo + verdura" },
+    { id:"desayuno", label:"Desayuno",       pct:25.4, hora:"07:30", nota:"4 huevos fritos (manteca light) + 2 Rapiditas con Finlandia light" },
+    { id:"colacion", label:"Media mañana",   pct:10.4, hora:"10:30", nota:"2-3 galletas de arroz con mermelada de arándanos y Finlandia light" },
+    { id:"tupper1",  label:"Almuerzo (fuente)", pct:32.1, hora:"13:00", nota:"Servido de las fuentes: proteína + papa/zanahoria + verdes" },
+    { id:"tupper2",  label:"Cena (fuente)",     pct:32.1, hora:"20:30", nota:"Servido de las fuentes: proteína + papa/zanahoria + verdes" },
   ],
   arranque: {},               // pasos de "cómo empezar" tildados
   // dias: { "YYYY-MM-DD": { agua, comidas:{id: true|"min"|false}, entreno, descanso,
@@ -6986,7 +7715,7 @@ const PLAN_ARRANQUE = [
   { id:"a7", t:"Elegí tu Día 1 y comprometete", d:"Puede ser hoy. Cuando lo elijas, tocá EMPEZAR. Desde ahí, solo se cumple el núcleo." },
 ];
 
-function VpPlan({ onBack, onAbrirCocina, onAbrirCalculadora, onAbrirTabla, onAbrirCompras }) {
+function VpPlan({ onBack, onAbrirCocina, onAbrirPreparar, onAbrirCalculadora, onAbrirTabla, onAbrirCompras }) {
   const [estado, setEstado]   = useState(null);
   const [tab, setTab]         = useState("hoy");
   const [hoy, setHoy]         = useState(planISO());
@@ -7268,6 +7997,11 @@ function VpPlan({ onBack, onAbrirCocina, onAbrirCalculadora, onAbrirTabla, onAbr
           </div>
         ))}
       </PlanCaja>
+      {onAbrirPreparar && (
+        <button onClick={()=>onAbrirPreparar()} style={{...btnLinea,width:"100%",marginBottom:6,padding:"12px 4px",background:G.gold,color:G.bg,border:"none",fontSize:11}}>
+          🍱 COCINA Y PORCIONES (compra → cocción → cuánto servirte)
+        </button>
+      )}
       <div style={{display:"flex",gap:6,marginBottom:6}}>
         <button style={btnLinea} onClick={()=>onAbrirCocina?.()}>🍳 COCINA</button>
         <button style={btnLinea} onClick={()=>onAbrirCompras?.()}>🛒 COMPRAS</button>
@@ -7305,7 +8039,7 @@ function VpPlan({ onBack, onAbrirCocina, onAbrirCalculadora, onAbrirTabla, onAbr
     grasas: macrosBatch.grasas / nTuppersNum,
   };
   // Objetivo por tupper = promedio de las comidas que NO son desayuno (tupper 1 / tupper 2, etc.)
-  const comidasNoDesayuno = estado.reparto.filter(r => r.id !== "desayuno");
+  const comidasNoDesayuno = vpPrepComidasFuente(estado.reparto);
   const objetivoTupper = comidasNoDesayuno.length ? comidasNoDesayuno.reduce((acc, r) => {
     const m = planMacrosComida(perfil, planNum(r.pct) || 0);
     return { kcal:acc.kcal+m.kcal, carbs:acc.carbs+m.carbs, prot:acc.prot+m.prot, grasas:acc.grasas+m.grasas };
@@ -7324,6 +8058,11 @@ function VpPlan({ onBack, onAbrirCocina, onAbrirCalculadora, onAbrirTabla, onAbr
   };
   const tabBalanza = (
     <>
+      {onAbrirPreparar && (
+        <button onClick={()=>onAbrirPreparar()} style={{...btnLinea,width:"100%",marginBottom:10,padding:"12px 4px",background:G.gold,color:G.bg,border:"none",fontSize:11}}>
+          🍱 NUEVO: COCINA Y PORCIONES (pesás cada fuente y te dice cuánto servirte)
+        </button>
+      )}
       <PlanCaja titulo="LA REGLA QUE ELIMINA LA CONFUSIÓN">
         <div style={{fontSize:12,color:G.text,lineHeight:1.7,fontFamily:"system-ui,sans-serif"}}>
           <div>1️⃣ <strong>Anotá SIEMPRE el peso crudo</strong> (es el que usa la tabla nutricional).</div>
@@ -8861,6 +9600,10 @@ function VpApp() {
   const [fijosDesde, setFijosDesde]         = useState(ini.fijosDesde || "selector");
   const [mostrarStock, setMostrarStock]     = useState(!!ini.mostrarStock);
   const [mostrarCocina, setMostrarCocina]   = useState(!!ini.mostrarCocina);
+  const [mostrarPreparar, setMostrarPreparar] = useState(!!ini.mostrarPreparar);
+  const [prepararDesde, setPrepararDesde]   = useState(ini.prepararDesde || "selector");
+  const [stockDesdePreparar, setStockDesdePreparar] = useState(false);
+  const [tablaDesdePreparar, setTablaDesdePreparar] = useState(false);
   const [mostrarRecetas, setMostrarRecetas] = useState(!!ini.mostrarRecetas);
   const [mostrarTablaNutricional, setMostrarTablaNutricional] = useState(!!ini.mostrarTablaNutricional);
   const [mostrarCalculadoraObjetivo, setMostrarCalculadoraObjetivo] = useState(!!ini.mostrarCalculadoraObjetivo);
@@ -8875,12 +9618,12 @@ function VpApp() {
     try {
       sessionStorage.setItem(VP_NAV_KEY, JSON.stringify({
         pilarInicial, mostrarCompras, mostrarLogros, mostrarPlan, mostrarFijos, mostrarFinanzas, fijosDesde,
-        mostrarStock, mostrarCocina, mostrarRecetas, mostrarTablaNutricional, mostrarCalculadoraObjetivo,
+        mostrarStock, mostrarCocina, mostrarPreparar, prepararDesde, mostrarRecetas, mostrarTablaNutricional, mostrarCalculadoraObjetivo,
         mostrarHistorialFitness, recetaParaCocinar, selectedMonthId: selectedMonth?.id || null, nav, wIdx, dIdx,
       }));
     } catch(e) {}
   }, [pilarInicial, mostrarCompras, mostrarLogros, mostrarPlan, mostrarFijos, mostrarFinanzas, fijosDesde,
-      mostrarStock, mostrarCocina, mostrarRecetas, mostrarTablaNutricional, mostrarCalculadoraObjetivo,
+      mostrarStock, mostrarCocina, mostrarPreparar, prepararDesde, mostrarRecetas, mostrarTablaNutricional, mostrarCalculadoraObjetivo,
       mostrarHistorialFitness, recetaParaCocinar, selectedMonth, nav, wIdx, dIdx]);
 
   function irAHoy(pilarId) {
@@ -8898,6 +9641,7 @@ function VpApp() {
     return <VpPlan
       onBack={() => setMostrarPlan(false)}
       onAbrirCocina={() => { setMostrarPlan(false); setMostrarCocina(true); }}
+      onAbrirPreparar={() => { setPrepararDesde("plan"); setMostrarPlan(false); setMostrarPreparar(true); }}
       onAbrirCompras={() => { setMostrarPlan(false); setMostrarCompras(true); }}
       onAbrirTabla={() => { setMostrarPlan(false); setMostrarTablaNutricional(true); }}
       onAbrirCalculadora={() => { setMostrarPlan(false); setMostrarCalculadoraObjetivo(true); }}
@@ -8923,14 +9667,24 @@ function VpApp() {
     />;
   }
 
+  // Preparar tuppers — compra → cocción → gramos cocidos por tupper → guardar
+  if (mostrarPreparar) {
+    const volver = () => { setMostrarPreparar(false); if (prepararDesde==="plan") setMostrarPlan(true); };
+    return <VpPrepararTuppers
+      onBack={volver}
+      onAbrirStock={() => { setMostrarPreparar(false); setStockDesdePreparar(true); setMostrarStock(true); }}
+      onAbrirTabla={() => { setMostrarPreparar(false); setTablaDesdePreparar(true); setMostrarTablaNutricional(true); }}
+    />;
+  }
+
   // Stock de alimentos — pantalla independiente
   if (mostrarStock) {
-    return <VpStock onBack={() => setMostrarStock(false)} />;
+    return <VpStock onBack={() => { setMostrarStock(false); if (stockDesdePreparar) { setStockDesdePreparar(false); setMostrarPreparar(true); } }} />;
   }
 
   // Tabla nutricional — gestión completa, fuente de datos para Recetas
   if (mostrarTablaNutricional) {
-    return <VpTablaNutricional onBack={() => setMostrarTablaNutricional(false)} />;
+    return <VpTablaNutricional onBack={() => { setMostrarTablaNutricional(false); if (tablaDesdePreparar) { setTablaDesdePreparar(false); setMostrarPreparar(true); } }} />;
   }
 
   // Calculadora de objetivo fijo — crudo total → tuppers variable
@@ -8975,6 +9729,7 @@ function VpApp() {
         onSelectCompras={() => setMostrarCompras(true)}
         onSelectLogros={() => setMostrarLogros(true)}
         onSelectPlan={() => setMostrarPlan(true)}
+        onSelectPreparar={() => { setPrepararDesde("selector"); setMostrarPreparar(true); }}
         onSelectFijos={() => { setFijosDesde("selector"); setMostrarFijos(true); }}
         onSelectFinanzas={() => setMostrarFinanzas(true)}
       />
@@ -9078,6 +9833,7 @@ function VpApp() {
             pilarInicial={pilarInicial}
             onBack={()=>setNav("week")}
             onAbrirCocina={()=>setMostrarCocina(true)}
+            onAbrirPreparar={()=>{ setPrepararDesde("dia"); setMostrarPreparar(true); }}
             onAbrirStock={()=>setMostrarStock(true)}
             onAbrirTablaNutricional={()=>setMostrarTablaNutricional(true)}
             onAbrirCalculadoraObjetivo={()=>setMostrarCalculadoraObjetivo(true)}
