@@ -2,6 +2,7 @@
 import { useState, useEffect, useRef } from "react";
 import { initializeApp, getApps } from "firebase/app";
 import { getFirestore, doc, setDoc, getDoc, onSnapshot } from "firebase/firestore";
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "firebase/auth";
 import * as XLSX from "xlsx";
 
 // ─── FIREBASE CONFIG ──────────────────────────────────────────────────────────
@@ -13,12 +14,23 @@ const FIREBASE_CONFIG = {
   messagingSenderId: process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID,
   appId:             process.env.NEXT_PUBLIC_FIREBASE_APP_ID,
 };
-let db = null, firebaseOk = false;
+let db = null, auth = null, firebaseOk = false;
 try {
   const app = getApps().length ? getApps()[0] : initializeApp(FIREBASE_CONFIG);
   db = getFirestore(app);
+  auth = getAuth(app);
   firebaseOk = true;
 } catch(e) { console.warn("Firebase no inicializado", e); }
+
+// Headers para /api/wearbody-import: la ruta exige el token del usuario logueado.
+async function vpIaHeaders() {
+  const h = { "Content-Type":"application/json" };
+  try {
+    const t = await auth?.currentUser?.getIdToken();
+    if (t) h["Authorization"] = `Bearer ${t}`;
+  } catch(e) {}
+  return h;
+}
 
 const DIAS   = ["Lunes","Martes","Miércoles","Jueves","Viernes","Sábado","Domingo"];
 const MESES  = ["Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"];
@@ -2470,7 +2482,7 @@ function VpRecetaForm({ recetaInicial, onGuardar, onCancelar }) {
 
       const response = await fetch("/api/wearbody-import", {
         method:"POST",
-        headers:{ "Content-Type":"application/json" },
+        headers:await vpIaHeaders(),
         body: JSON.stringify({
           model:"claude-sonnet-4-6",
           max_tokens:1500,
@@ -3460,7 +3472,7 @@ function VpTablaNutricional({ onBack }) {
 
       const response = await fetch("/api/wearbody-import", {
         method:"POST",
-        headers:{ "Content-Type":"application/json" },
+        headers:await vpIaHeaders(),
         body: JSON.stringify({
           model:"claude-sonnet-4-6",
           max_tokens:4000,
@@ -4020,6 +4032,12 @@ function VpSelector({ onSelect, onSelectHoy, onSelectCompras, onSelectLogros, on
         </div>
         {err&&<div style={{fontSize:10,color:"#C9724C",marginTop:6,textAlign:"center",letterSpacing:1}}>{err}</div>}
       </div>
+      <div style={{textAlign:"center",marginTop:24}}>
+        <button onClick={() => auth && signOut(auth)}
+          style={{background:"none",border:"none",color:G.textSec,fontSize:11,letterSpacing:1,cursor:"pointer",textDecoration:"underline"}}>
+          Cerrar sesión
+        </button>
+      </div>
     </div>
   );
 }
@@ -4315,7 +4333,7 @@ function VpWearjoyImport({ tipo, onDatosExtraidos }) {
 
       const resp = await fetch("/api/wearbody-import", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: await vpIaHeaders(),
         body: JSON.stringify({
           model: "claude-sonnet-4-6",
           max_tokens: 1000,
@@ -4862,7 +4880,7 @@ function VpWearjoyEntrenamiento({ tipo, onDatosAplicados }) {
       });
       const resp = await fetch("/api/wearbody-import", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: await vpIaHeaders(),
         body: JSON.stringify({
           model: "claude-sonnet-4-6", max_tokens: 800,
           messages: [{ role:"user", content:[
@@ -4998,7 +5016,7 @@ function VpImportarRutinaFoto({ onSeleccionarFuerza, onSeleccionarWod }) {
       });
       const resp = await fetch("/api/wearbody-import", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: await vpIaHeaders(),
         body: JSON.stringify({
           model: "claude-sonnet-4-6", max_tokens: 600,
           messages: [{ role:"user", content:[
@@ -8433,8 +8451,68 @@ function VpApp() {
 // ═══════════════════════════════════════════════════════════════════════════════
 // APP ROOT — Jarvis Wake Up → Un Nuevo Comienzo
 // ═══════════════════════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════════
+// ACCESO — login con Firebase Auth (email + contraseña). Sin sesión no se
+// muestra nada ni se leen datos: las reglas de Firestore exigen el usuario.
+// La sesión queda guardada en el dispositivo, así que se entra una sola vez.
+// ═══════════════════════════════════════════════════════════════════════════
+function vpErrorLogin(code) {
+  if (["auth/invalid-credential","auth/wrong-password","auth/user-not-found","auth/invalid-email"].includes(code))
+    return "Email o contraseña incorrectos";
+  if (code === "auth/too-many-requests") return "Demasiados intentos. Probá en unos minutos";
+  if (code === "auth/network-request-failed") return "Sin conexión. Revisá internet";
+  return "No se pudo entrar. Probá de nuevo";
+}
+
+function AccesoScreen() {
+  const [email, setEmail] = useState("");
+  const [pass, setPass]   = useState("");
+  const [err, setErr]     = useState("");
+  const [enviando, setEnviando] = useState(false);
+
+  async function entrar(e) {
+    e?.preventDefault?.();
+    if (!email.trim() || !pass) { setErr("Completá email y contraseña"); return; }
+    setEnviando(true); setErr("");
+    try { await signInWithEmailAndPassword(auth, email.trim(), pass); }
+    catch (e) { setErr(vpErrorLogin(e?.code)); }
+    setEnviando(false);
+  }
+
+  return (
+    <div style={{minHeight:"100vh",background:"#000",display:"flex",alignItems:"center",justifyContent:"center",
+      padding:"24px 16px",fontFamily:"system-ui,sans-serif"}}>
+      <form onSubmit={entrar} style={{width:"100%",maxWidth:340}}>
+        <div style={{fontSize:10,color:G.gold,letterSpacing:4,textAlign:"center",marginBottom:6}}>ACCESO PRIVADO</div>
+        <div style={{fontSize:13,color:G.textSec,textAlign:"center",marginBottom:24}}>Entrá con tu cuenta para ver tus datos</div>
+        <input type="email" autoComplete="username" inputMode="email" placeholder="Email"
+          value={email} onChange={e=>setEmail(e.target.value)}
+          style={{...S.inp(false),width:"100%",boxSizing:"border-box",fontSize:16,padding:"12px",marginBottom:10}}/>
+        <input type="password" autoComplete="current-password" placeholder="Contraseña"
+          value={pass} onChange={e=>setPass(e.target.value)}
+          style={{...S.inp(false),width:"100%",boxSizing:"border-box",fontSize:16,padding:"12px",marginBottom:14}}/>
+        <button type="submit" disabled={enviando}
+          style={{width:"100%",padding:"14px",background:G.gold,border:"none",borderRadius:3,color:"#000",
+            fontSize:14,fontWeight:700,letterSpacing:3,cursor:"pointer",opacity:enviando?.6:1}}>
+          {enviando ? "ENTRANDO…" : "ENTRAR"}
+        </button>
+        {err && <div style={{fontSize:12,color:"#C9724C",marginTop:12,textAlign:"center"}}>{err}</div>}
+      </form>
+    </div>
+  );
+}
+
 export default function App(){
+  const [usuario, setUsuario] = useState(undefined); // undefined = verificando sesión
   const [activo,setActivo]=useState(false);
+
+  useEffect(() => {
+    if (!auth) { setUsuario(null); return; }
+    return onAuthStateChanged(auth, u => setUsuario(u || null));
+  }, []);
+
+  if (usuario === undefined) return <div style={{minHeight:"100vh",background:"#000"}}/>;
+  if (!usuario) return <AccesoScreen/>;
 
   if(!activo) return <LoginScreen onLogin={()=>setActivo(true)}/>;
 
