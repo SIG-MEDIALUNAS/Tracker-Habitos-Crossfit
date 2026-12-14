@@ -3748,7 +3748,7 @@ function VpTablaNutricional({ onBack }) {
 // ═══════════════════════════════════════════════════════════════════════════════
 // PANTALLA DE SELECCIÓN — 5 PILARES
 // ═══════════════════════════════════════════════════════════════════════════════
-function VpSelector({ onSelect, onSelectHoy, onSelectCompras, onSelectLogros, onSelectPlan, onSelectFijos }) {
+function VpSelector({ onSelect, onSelectHoy, onSelectCompras, onSelectLogros, onSelectPlan, onSelectFijos, onSelectFinanzas }) {
   const [codigo, setCodigo] = useState("");
   const [err, setErr]       = useState("");
   const [scores, setScores] = useState({});
@@ -3898,6 +3898,7 @@ function VpSelector({ onSelect, onSelectHoy, onSelectCompras, onSelectLogros, on
 
       {/* Gastos fijos del hogar — acceso + alerta de los días 5 */}
       {onSelectFijos && <GfTarjetaSelector onAbrir={onSelectFijos}/>}
+      {onSelectFinanzas && <FinTarjetaSelector onAbrir={onSelectFinanzas}/>}
 
       {/* Pilares */}
       {VP_PILARES.map(p => {
@@ -8228,12 +8229,230 @@ function VpGastosFijos({ onBack }) {
 }
 
 
+// ═══════════════════════════════════════════════════════════════════════════
+// FINANZAS — ingresos del mes y ahorro.
+//  · Ingresos por mes (sueldo, alquiler Ituzaingó, aguinaldo…). Si el mes está vacío
+//    se copian del mes anterior (los "únicos", como el aguinaldo, arrancan en 0).
+//  · Ahorro del mes = ingresos − fijos pagados − gastos variables (compras + "+ Gasto").
+// Persistencia: Firestore + copia en localStorage (igual que gastos fijos).
+// ═══════════════════════════════════════════════════════════════════════════
+function finIngPath(mid) { return `vida_personal/_finanzas/ingresos/${mid}`; }
+function finLsIng(mid) { return `fin_ing_${mid}`; }
+const FIN_ING_DEFAULT = [
+  { id:"sueldo",    nombre:"Sueldo",             monto:0 },
+  { id:"alquiler",  nombre:"Alquiler Ituzaingó", monto:0 },
+  { id:"aguinaldo", nombre:"Aguinaldo",          monto:0, unico:true },
+];
+function finNuevoId() { return `ing_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`; }
+function finTotalIngresos(ing) { return (ing?.items || []).reduce((a, it) => a + (it.monto || 0), 0); }
+
+// Ingresos del mes. Si no hay nada guardado, propone los del mes anterior (sin guardar).
+async function finLeerIngresos(mid) {
+  const actual = await gfLeer(finIngPath(mid), finLsIng(mid), null);
+  if (actual && actual.items) return { ...actual, copiado:false };
+  const ant = gfMesAnterior(mid);
+  const prev = await gfLeer(finIngPath(ant), finLsIng(ant), null);
+  if (prev && prev.items && prev.items.length) {
+    return { items: prev.items.map(it => ({ ...it, monto: it.unico ? 0 : (it.monto || 0) })), copiado:true, desde:ant };
+  }
+  return { items: FIN_ING_DEFAULT.map(it => ({ ...it })), copiado:false, nuevo:true };
+}
+async function finGuardarIngresos(mid, items) {
+  const data = { items: items.map(({ id, nombre, monto, unico }) => ({ id, nombre, monto: monto || 0, ...(unico ? { unico:true } : {}) })) };
+  const ok = await gfEscribir(finIngPath(mid), finLsIng(mid), data);
+  try { window.dispatchEvent(new CustomEvent("fin-ingresos", { detail:{ mid } })); } catch(e) {}
+  return ok;
+}
+
+// Números del mes: ingresos, gastos y ahorro
+async function finCargarMes(mid) {
+  const [ing, comp, plantilla, mesF] = await Promise.all([
+    finLeerIngresos(mid),
+    firebaseOk ? getDoc(doc(db, vpComprasMesPath(mid))).then(sn => sn.exists() ? sn.data() : null).catch(() => null) : Promise.resolve(null),
+    gfLeer(GF_PLANTILLA_PATH, GF_LS_PLANTILLA, { items:[] }),
+    gfLeer(gfMesPath(mid), gfLsMes(mid), { items:{} }),
+  ]);
+  const resF = gfResumen({ items: plantilla.items || [] }, { items: mesF.items || {} });
+  const ingresos = ing.copiado || ing.nuevo ? 0 : finTotalIngresos(ing);
+  const variables = comp?.total || 0;
+  const fijosPagados = resF.totalPagado;
+  const fijosPendientes = resF.aPagar;
+  const ahorro = ingresos - fijosPagados - variables;
+  return { mid, ing, ingresos, variables, fijosPagados, fijosPendientes, ahorro,
+    ahorroProyectado: ahorro - fijosPendientes, cargaIngresos: !(ing.copiado || ing.nuevo) };
+}
+
+function useFinMes(mid) {
+  const [st, setSt] = useState({ cargando:true, datos:null });
+  const [v, setV] = useState(0);
+  useEffect(() => {
+    const re = () => setV(x => x + 1);
+    window.addEventListener("vp-gasto", re);
+    window.addEventListener("fin-ingresos", re);
+    return () => { window.removeEventListener("vp-gasto", re); window.removeEventListener("fin-ingresos", re); };
+  }, []);
+  useEffect(() => {
+    let vivo = true;
+    finCargarMes(mid).then(d => { if (vivo) setSt({ cargando:false, datos:d }); })
+      .catch(() => { if (vivo) setSt({ cargando:false, datos:null }); });
+    return () => { vivo = false; };
+  }, [mid, v]);
+  return st;
+}
+
+function finColorAhorro(n) { return n >= 0 ? "#7AB85A" : "#C9724C"; }
+
+// Tarjeta en el selector principal
+function FinTarjetaSelector({ onAbrir }) {
+  const { cargando, datos } = useFinMes(vpMesId());
+  const sub = cargando ? "Cargando…"
+    : !datos ? "Tocá para ver tus números"
+    : !datos.cargaIngresos ? "Cargá tus ingresos del mes →"
+    : `Ingresos $${gfFmt(datos.ingresos)} · gastado $${gfFmt(datos.fijosPagados + datos.variables)}`;
+  return (
+    <div onClick={onAbrir} data-testid="fin-tarjeta"
+      style={{ display:"flex", alignItems:"center", gap:10, padding:"11px 12px", marginBottom:20, borderRadius:4,
+        cursor:"pointer", background:G.surf, border:`1px solid ${G.border}` }}>
+      <span style={{ fontSize:20 }}>💰</span>
+      <div style={{ flex:1, minWidth:0 }}>
+        <div style={{ fontSize:11, fontWeight:700, letterSpacing:1, fontFamily:"'Courier New',monospace", color:G.textSec }}>
+          AHORRO DEL MES
+        </div>
+        <div style={{ fontSize:10, color:G.textSec, marginTop:2 }}>{sub}</div>
+      </div>
+      {datos?.cargaIngresos && (
+        <span style={{ fontSize:15, fontWeight:700, color:finColorAhorro(datos.ahorro) }}>${gfFmt(datos.ahorro)}</span>
+      )}
+      <span style={{ fontSize:12, color:G.textDim }}>›</span>
+    </div>
+  );
+}
+
+function FinFila({ label, valor, signo, color, fuerte }) {
+  return (
+    <div style={{ display:"flex", justifyContent:"space-between", padding:"6px 0",
+      borderBottom: fuerte ? "none" : `1px solid ${G.border}`, fontSize: fuerte ? 16 : 13 }}>
+      <span style={{ color: fuerte ? G.text : G.textSec, fontWeight: fuerte ? 700 : 400 }}>{label}</span>
+      <span style={{ color: color || G.text, fontWeight: fuerte ? 700 : 500 }}>{signo || ""}${gfFmt(valor)}</span>
+    </div>
+  );
+}
+
+function VpFinanzas({ onBack }) {
+  const [mid, setMid] = useState(vpMesId());
+  const { cargando, datos } = useFinMes(mid);
+  const [items, setItems] = useState(null);
+  const [estado, setEstado] = useState("idle"); // idle | saving | saved | error
+  const esFuturo = mid > vpMesId();
+
+  useEffect(() => { setItems(null); setEstado("idle"); }, [mid]);
+  useEffect(() => {
+    if (datos && datos.mid === mid && items === null) {
+      setItems(datos.ing.items.map(it => ({ ...it, txt: it.monto ? gfFmt(it.monto) : "" })));
+    }
+  }, [datos, mid]);
+
+  function cambiar(i, campo, val) {
+    setItems(arr => arr.map((it, j) => j === i ? { ...it, [campo]: val } : it));
+    setEstado("idle");
+  }
+  async function guardar() {
+    setEstado("saving");
+    const lista = (items || []).filter(it => (it.nombre || "").trim())
+      .map(it => ({ id: it.id, nombre: it.nombre.trim(), monto: gfMonto(it.txt), unico: it.unico }));
+    const ok = await finGuardarIngresos(mid, lista);
+    setEstado(ok ? "saved" : "error");
+    if (ok) setTimeout(() => setEstado("idle"), 1500);
+  }
+
+  const totalEditado = (items || []).reduce((a, it) => a + gfMonto(it.txt), 0);
+
+  return (
+    <div style={{ minHeight:"100vh", background:G.bg, fontFamily:"system-ui,sans-serif",
+      padding:"24px 16px 96px", maxWidth:430, margin:"0 auto" }}>
+      <div style={{ display:"flex", alignItems:"center", gap:8, marginBottom:16 }}>
+        <button onClick={onBack} style={S.btn(false, false)}>← Pilares</button>
+      </div>
+      <div style={{ textAlign:"center", marginBottom:14 }}>
+        <div style={{ fontSize:28, marginBottom:6 }}>💰</div>
+        <div style={{ fontSize:14, fontWeight:700, color:G.text, letterSpacing:1, fontFamily:"'Courier New',monospace" }}>
+          AHORRO DEL MES
+        </div>
+      </div>
+
+      {/* Selector de mes */}
+      <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:12 }}>
+        <button onClick={() => setMid(gfMesAnterior(mid))} style={S.btn(false, false)}>‹</button>
+        <div style={{ fontSize:14, color:G.gold, fontWeight:700 }}>{gfMesLabel(mid)}</div>
+        <button onClick={() => setMid(gfMesSiguiente(mid))} disabled={esFuturo}
+          style={{ ...S.btn(false, false), opacity: esFuturo ? .3 : 1 }}>›</button>
+      </div>
+
+      {/* Resumen */}
+      <div style={{ ...S.card, padding:"14px" }}>
+        {cargando || !datos ? (
+          <div style={{ fontSize:12, color:G.textSec, textAlign:"center" }}>Cargando…</div>
+        ) : (
+          <>
+            <FinFila label="Ingresos" valor={datos.ingresos} color="#7AB85A"/>
+            <FinFila label="Fijos pagados" valor={datos.fijosPagados} signo="−"/>
+            <FinFila label="Gastos variables" valor={datos.variables} signo="−"/>
+            <FinFila label="Ahorro" valor={Math.abs(datos.ahorro)} signo={datos.ahorro < 0 ? "−" : ""}
+              color={finColorAhorro(datos.ahorro)} fuerte/>
+            {datos.fijosPendientes > 0 && (
+              <div style={{ fontSize:11, color:G.textSec, marginTop:6 }}>
+                Te faltan pagar ${gfFmt(datos.fijosPendientes)} de fijos. Si los pagás, el ahorro queda en{" "}
+                <b style={{ color:finColorAhorro(datos.ahorroProyectado) }}>${gfFmt(datos.ahorroProyectado)}</b>.
+              </div>
+            )}
+            {!datos.cargaIngresos && (
+              <div style={{ fontSize:11, color:G.gold, marginTop:6 }}>
+                Todavía no guardaste los ingresos de este mes. Cargalos abajo.
+              </div>
+            )}
+          </>
+        )}
+      </div>
+
+      {/* Ingresos */}
+      <div style={{ ...S.card, padding:"14px" }}>
+        <div style={{ fontSize:9, color:G.gold, letterSpacing:2, marginBottom:10 }}>INGRESOS DE {gfMesLabel(mid).toUpperCase()}</div>
+        {datos?.ing?.copiado && items && (
+          <div style={{ fontSize:11, color:G.textSec, marginBottom:10 }}>
+            Copiado de {gfMesLabel(datos.ing.desde)}. Revisá los montos y guardá.
+          </div>
+        )}
+        {(items || []).map((it, i) => (
+          <div key={it.id} style={{ display:"flex", gap:6, marginBottom:8, alignItems:"center" }}>
+            <input value={it.nombre} onChange={e => cambiar(i, "nombre", e.target.value)} placeholder="Ingreso"
+              style={{ ...S.inp(false), flex:3, fontSize:14 }}/>
+            <input value={it.txt} onChange={e => cambiar(i, "txt", e.target.value)} inputMode="decimal" placeholder="$ 0"
+              style={{ ...S.inp(false), flex:2, fontSize:14, textAlign:"right" }}/>
+            <button onClick={() => { setItems(arr => arr.filter((_, j) => j !== i)); setEstado("idle"); }}
+              aria-label="Quitar" style={{ background:"none", border:"none", color:G.textSec, fontSize:18, cursor:"pointer" }}>×</button>
+          </div>
+        ))}
+        <button onClick={() => setItems(arr => [...(arr || []), { id: finNuevoId(), nombre:"", txt:"" }])}
+          style={{ ...S.btn(false, false), width:"100%", marginBottom:10 }}>+ Agregar ingreso</button>
+        <div style={{ display:"flex", justifyContent:"space-between", fontSize:13, color:G.textSec, marginBottom:10 }}>
+          <span>Total</span><span style={{ color:G.text, fontWeight:700 }}>${gfFmt(totalEditado)}</span>
+        </div>
+        <button onClick={guardar} disabled={!items || estado === "saving"}
+          style={{ ...S.btn(true, false), width:"100%", padding:"12px" }}>
+          {estado === "saving" ? "Guardando…" : estado === "saved" ? "✓ Guardado" : estado === "error" ? "Error, reintentar" : "Guardar ingresos"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function VpApp() {
   const [pilarInicial, setPilarInicial] = useState(null);
   const [mostrarCompras, setMostrarCompras] = useState(false);
   const [mostrarLogros, setMostrarLogros]   = useState(false);
   const [mostrarPlan, setMostrarPlan]       = useState(false);
   const [mostrarFijos, setMostrarFijos]     = useState(false);
+  const [mostrarFinanzas, setMostrarFinanzas] = useState(false);
   const [fijosDesde, setFijosDesde]         = useState("selector");
   const [mostrarStock, setMostrarStock]     = useState(false);
   const [mostrarCocina, setMostrarCocina]   = useState(false);
@@ -8266,6 +8485,11 @@ function VpApp() {
       onAbrirTabla={() => { setMostrarPlan(false); setMostrarTablaNutricional(true); }}
       onAbrirCalculadora={() => { setMostrarPlan(false); setMostrarCalculadoraObjetivo(true); }}
     />;
+  }
+
+  // Finanzas — ingresos y ahorro del mes
+  if (mostrarFinanzas) {
+    return <VpFinanzas onBack={() => setMostrarFinanzas(false)} />;
   }
 
   // Gastos fijos del hogar — plantilla única + monto/pago mensual; alimenta los gastos de Compras
@@ -8335,6 +8559,7 @@ function VpApp() {
         onSelectLogros={() => setMostrarLogros(true)}
         onSelectPlan={() => setMostrarPlan(true)}
         onSelectFijos={() => { setFijosDesde("selector"); setMostrarFijos(true); }}
+        onSelectFinanzas={() => setMostrarFinanzas(true)}
       />
     );
   }
