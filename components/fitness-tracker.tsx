@@ -1488,8 +1488,14 @@ function VpListaCompras({ onBack, onAbrirStock, onAbrirFijos }) {
   const [nuevo, setNuevo] = useState("");
   const [cantidadNueva, setCantidadNueva] = useState("");
   const [unidadNueva, setUnidadNueva] = useState("kg");
-  const [montoNuevo, setMontoNuevo] = useState("");
-  const [sectorActivo, setSectorActivo] = useState("verduleria");
+  const [sectorActivo, setSectorActivo] = useState("todos");
+  const [sectorNuevo, setSectorNuevo] = useState("supermercado");
+  const [tabCompras, setTabComprasRaw] = useState(() => { try { return sessionStorage.getItem("vp_compras_tab") || "lista"; } catch(e) { return "lista"; } });
+  function setTabCompras(t) { setTabComprasRaw(t); try { sessionStorage.setItem("vp_compras_tab", t); } catch(e) {} }
+  const [precioDe, setPrecioDe] = useState(null);   // id del item al que se le está pidiendo el precio
+  const [precioTxt, setPrecioTxt] = useState("");
+  const [verComprados, setVerComprados] = useState(false);
+  const [verTodosGastos, setVerTodosGastos] = useState(false);
 
   const sidActual = vpSemanaId();
   const midActual = vpMesId();
@@ -1643,15 +1649,28 @@ function VpListaCompras({ onBack, onAbrirStock, onAbrirFijos }) {
   // ── CRUD items activos ────────────────────────────────────────────────────────
   function agregar() {
     const texto = nuevo.trim(); if (!texto) return;
-    const monto = montoNuevo.trim() ? parseFloat(montoNuevo.replace(",",".")) : null;
     const cantidad = cantidadNueva.trim() ? parseFloat(cantidadNueva.replace(",",".")) : null;
     persistirActivos([...items, {
       id:`${Date.now()}_${Math.random().toString(36).slice(2,6)}`,
-      texto, monto:(monto&&!isNaN(monto))?monto:null,
+      texto, monto:null,
       cantidad:(cantidad&&!isNaN(cantidad))?cantidad:null,
-      unidad:unidadNueva, sector:sectorActivo, comprado:false, fechaComprado:null,
+      unidad:unidadNueva, sector:sectorActivo==="todos"?sectorNuevo:sectorActivo, comprado:false, fechaComprado:null,
     }]);
-    setNuevo(""); setMontoNuevo(""); setCantidadNueva("");
+    setNuevo(""); setCantidadNueva("");
+  }
+
+  // Tildar un producto: primero pregunta cuánto se pagó (opcional)
+  function marcarComprado(it) {
+    if (precioDe === it.id) { setPrecioDe(null); return; }
+    setPrecioDe(it.id); setPrecioTxt(it.monto ? String(it.monto) : "");
+  }
+  async function confirmarComprado(it, monto) {
+    const ts = Date.now();
+    const item = { ...it, monto: monto > 0 ? monto : null, comprado:true, fechaComprado:ts };
+    setPrecioDe(null); setPrecioTxt("");
+    persistirActivos(items.map(x => x.id === it.id ? item : x));
+    await archivarCompra(item, ts);
+    if (item.cantidad != null) sumarAlStock(item);
   }
 
   async function toggleComprado(id) {
@@ -1666,28 +1685,13 @@ function VpListaCompras({ onBack, onAbrirStock, onAbrirFijos }) {
   }
 
   function eliminar(id) { persistirActivos(items.filter(it=>it.id!==id)); }
-  function limpiarComprados(sectorId) { persistirActivos(items.filter(it=>!(it.comprado&&it.sector===sectorId))); }
-  function editarMonto(id, valor) {
-    const monto = valor.trim() ? parseFloat(valor.replace(",",".")) : null;
-    persistirActivos(items.map(it=>it.id===id?{...it,monto:(monto&&!isNaN(monto))?monto:null}:it));
-  }
+
 
   // ── Cálculos UI ──────────────────────────────────────────────────────────────
-  const itemsSector = items.filter(it=>it.sector===sectorActivo);
-  const pendientesSector = itemsSector.filter(it=>!it.comprado);
-  const compradosSector  = itemsSector.filter(it=>it.comprado && vpEsHoy(it.fechaComprado));
-  const totalSector = compradosSector.reduce((a,it)=>a+(it.monto||0),0);
-  const esSectorAlimento = VP_SECTORES_ALIMENTO.includes(sectorActivo);
   const totalSemanal = semanaActual?.total || 0;
   const totalComprasMes = mesActual?.total || 0;
   const totalFijosMes = gfEst.resumen.totalPagado;          // solo lo PAGADO de gastos fijos
   const totalMensual = totalComprasMes + totalFijosMes;      // compras + gastos fijos del hogar
-  const diasSemana = semanaActual ? Object.entries(semanaActual.dias||{}) : [];
-  const rankingSectores = VP_SECTORES_COMPRA.map(s => {
-    const its = items.filter(it=>it.sector===s.id&&it.comprado);
-    const total = its.reduce((a,it)=>a+(it.monto||0),0);
-    return { ...s, total, pend:items.filter(it=>it.sector===s.id&&!it.comprado).length };
-  }).sort((a,b)=>b.total-a.total);
   const fmt = n => n.toLocaleString("es-AR",{minimumFractionDigits:0,maximumFractionDigits:2});
 
   const DIAS_ORDEN = ["Lun","Mar","Mié","Jue","Vie","Sáb","Dom"];
@@ -1695,7 +1699,6 @@ function VpListaCompras({ onBack, onAbrirStock, onAbrirFijos }) {
     ...VP_SECTORES_COMPRA.map(s => ({ ...s, total:compraPorSector[s.id] || 0 })),
     { id:"fijos", label:"Hogar · Gastos fijos", emoji:"🏠", color:GF_COLOR, total:totalFijosMes },
   ].filter(s => s.total > 0).sort((a, b) => b.total - a.total);
-  const fijosPagadosLista = gfPagadosLista(gfEst.mes);
 
 
   // ── PANTALLA HISTORIAL SEMANAS ────────────────────────────────────────────────
@@ -1841,286 +1844,293 @@ function VpListaCompras({ onBack, onAbrirStock, onAbrirFijos }) {
   }
 
   // ── VISTA PRINCIPAL ───────────────────────────────────────────────────────────
+  const sectorInfo = id => VP_SECTORES_COMPRA.find(s => s.id === id) || { emoji:"📦", label:id, color:G.textSec };
+  const sectoresLista = VP_SECTORES_COMPRA.filter(s => VP_SECTORES_ALIMENTO.includes(s.id));
+  const itemsVista = sectorActivo === "todos" ? items : items.filter(it => it.sector === sectorActivo);
+  const pendientesVista = itemsVista.filter(it => !it.comprado);
+  const compradosVista = itemsVista.filter(it => it.comprado && vpEsHoy(it.fechaComprado));
+  const totalCompradosVista = compradosVista.reduce((a, it) => a + (it.monto || 0), 0);
+  const hoyNombre = vpDiaNombre();
+  const totalHoy = semanaActual?.dias?.[hoyNombre]?.total || 0;
+  const gastosVidaMes = finGastosVida(compraPorSector);
+  const pctVida = Math.min(100, gastosVidaMes / FIN_GASTOS_VIDA_META * 100);
+  const maxDia = Math.max(1, ...DIAS_ORDEN.map(d => semanaActual?.dias?.[d]?.total || 0));
+  const ultimos = DIAS_ORDEN.slice().reverse().flatMap(d =>
+    (semanaActual?.dias?.[d]?.items || []).map((it, i) => ({ ...it, dia:d, k:`${d}_${i}` })))
+    .sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  const maxMes = rankingMes.length ? rankingMes[0].total : 1;
+  const chip = (activo, color) => ({
+    flexShrink:0, whiteSpace:"nowrap", padding:"8px 12px", fontSize:12, cursor:"pointer", borderRadius:20,
+    border:`1px solid ${activo ? color : G.border}`, background: activo ? `${color}22` : G.surf2,
+    color: activo ? color : G.textSec, fontWeight: activo ? 600 : 400, touchAction:"manipulation",
+  });
+  const tarjeta = { border:`1px solid ${G.border}`, borderRadius:10, background:G.surf, padding:"14px", marginBottom:12 };
+  const titulo = { fontSize:10, color:G.gold, letterSpacing:2, marginBottom:10, fontWeight:600 };
+
+  function filaPendiente(it) {
+    const sc = sectorInfo(it.sector);
+    const pidiendo = precioDe === it.id;
+    return (
+      <div key={it.id} style={{ border:`1px solid ${pidiendo ? G.gold : G.border}`, borderRadius:8, marginBottom:6,
+        background:G.surf, overflow:"hidden" }}>
+        <div style={{ display:"flex", alignItems:"center", gap:12, padding:"12px" }}>
+          <button onClick={() => marcarComprado(it)} aria-label={`Comprado ${it.texto}`}
+            style={{ width:26, height:26, borderRadius:13, flexShrink:0, cursor:"pointer", background:"transparent",
+              border:`2px solid ${pidiendo ? G.gold : G.textSec}`, touchAction:"manipulation" }}/>
+          <div style={{ flex:1, minWidth:0 }} onClick={() => marcarComprado(it)}>
+            <div style={{ fontSize:15, color:G.text, textTransform:"capitalize" }}>{it.texto}</div>
+            <div style={{ fontSize:11, color:G.textSec, marginTop:2 }}>
+              {sectorActivo === "todos" && <span style={{ color:sc.color }}>{sc.emoji} {sc.label}</span>}
+              {it.cantidad != null && <>{sectorActivo === "todos" ? " · " : ""}{it.cantidad} {VP_UNIDADES.find(u => u.id === it.unidad)?.label}</>}
+            </div>
+          </div>
+          <button onClick={() => eliminar(it.id)} aria-label={`Quitar ${it.texto}`}
+            style={{ background:"none", border:"none", color:G.textDim, fontSize:20, cursor:"pointer", padding:"0 4px", lineHeight:1 }}>×</button>
+        </div>
+        {pidiendo && (
+          <div style={{ display:"flex", gap:6, padding:"0 12px 12px", alignItems:"center" }}>
+            <span style={{ fontSize:12, color:G.textSec }}>¿Cuánto pagaste?</span>
+            <input autoFocus value={precioTxt} onChange={e => setPrecioTxt(e.target.value)} inputMode="decimal" placeholder="$"
+              onKeyDown={e => e.key === "Enter" && confirmarComprado(it, gfMonto(precioTxt))}
+              style={{ ...S.inp(false), flex:1, fontSize:16, textAlign:"right" }}/>
+            <button onClick={() => confirmarComprado(it, gfMonto(precioTxt))}
+              style={{ padding:"9px 12px", borderRadius:6, background:G.gold, border:"none", color:G.bg, fontWeight:700, cursor:"pointer" }}>✓</button>
+            <button onClick={() => confirmarComprado(it, 0)}
+              style={{ padding:"9px 8px", borderRadius:6, background:G.surf2, border:`1px solid ${G.border}`, color:G.textSec, fontSize:11, cursor:"pointer" }}>Sin $</button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div style={{minHeight:"100vh",background:G.bg,fontFamily:"system-ui,sans-serif",
-      padding:"24px 16px 56px",maxWidth:430,margin:"0 auto"}}>
+      padding:"20px 16px 110px",maxWidth:430,margin:"0 auto"}}>
 
       {/* Header */}
-      <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:16}}>
+      <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:14}}>
         <button onClick={onBack} style={S.btn(false,false)}>← Pilares</button>
-        <div style={{flex:1,textAlign:"right",display:"flex",gap:6,justifyContent:"flex-end"}}>
-          {onAbrirFijos&&<button onClick={onAbrirFijos} data-testid="btn-fijos"
-            style={{fontSize:10,padding:"5px 10px",borderRadius:3,letterSpacing:.5,
-              background:G.surf2,color:G.textSec,border:`1px solid ${G.border}`,cursor:"pointer",fontWeight:600}}>
-            🏠 FIJOS
-          </button>}
-          {onAbrirStock&&<button onClick={onAbrirStock}
-            style={{fontSize:10,padding:"5px 10px",borderRadius:3,letterSpacing:.5,
-              background:G.surf2,color:G.textSec,border:`1px solid ${G.border}`,cursor:"pointer",fontWeight:600}}>
-            📦 STOCK
-          </button>}
-          <span style={{fontSize:10,padding:"5px 8px",borderRadius:3,letterSpacing:.5,
-            background:saveStatus==="saving"?G.goldDim:saveStatus==="saved"?G.okBg:G.surf2,
-            color:saveStatus==="saving"?G.gold:saveStatus==="saved"?"#7AB85A":G.textDim,
-            border:`1px solid ${G.border}`}}>
-            {saveStatus==="saving"?"GUARDANDO…":saveStatus==="saved"?"✓ GUARDADO":"AUTO"}
-          </span>
-        </div>
-      </div>
-
-      <div style={{textAlign:"center",marginBottom:16}}>
-        <div style={{fontSize:28,marginBottom:6}}>🛒</div>
-        <div style={{fontSize:14,fontWeight:700,color:G.text,letterSpacing:1,fontFamily:"'Courier New',monospace"}}>
-          LISTA DE COMPRAS
-        </div>
+        <div style={{flex:1}}/>
+        {onAbrirFijos&&<button onClick={onAbrirFijos} data-testid="btn-fijos" style={chip(false, GF_COLOR)}>🏠 Fijos</button>}
+        {onAbrirStock&&<button onClick={onAbrirStock} style={chip(false, G.gold)}>📦 Stock</button>}
+        {saveStatus!=="idle"&&<span style={{fontSize:10,color:saveStatus==="saved"?"#7AB85A":saveStatus==="error"?"#C9724C":G.gold}}>
+          {saveStatus==="saving"?"…":saveStatus==="saved"?"✓":"!"}</span>}
       </div>
 
       <GfBanner alerta={gfEst.alerta} onClick={onAbrirFijos}/>
 
-      {/* KPIs semanal / mensual */}
-      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:10}}>
-        <div onClick={()=>{cargarHistorialSemanas();setVistaHistorial("semanas");}}
-          style={{border:`1px solid ${G.border}`,borderRadius:4,padding:"12px",
-            background:G.surf,textAlign:"center",cursor:"pointer"}}>
-          <div style={{fontSize:9,color:G.textDim,letterSpacing:1,marginBottom:4}}>ESTA SEMANA</div>
-          <div style={{fontSize:18,fontWeight:700,color:G.gold}}>${fmt(totalSemanal)}</div>
-          <div style={{fontSize:9,color:G.textDim,marginTop:4}}>Ver historial →</div>
+      {/* Resumen del mes */}
+      <div style={{...tarjeta, background:`linear-gradient(135deg, ${G.surf} 0%, #16130a 100%)`, border:`1px solid ${G.goldMid}`}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start"}}>
+          <div onClick={()=>{cargarHistorialMeses();setVistaHistorial("meses");}} style={{cursor:"pointer"}}>
+            <div style={{fontSize:11,color:G.textSec}}>Gastado en {MESES[new Date().getMonth()].toLowerCase()}</div>
+            <div data-testid="total-mensual" style={{fontSize:30,fontWeight:800,color:G.gold,lineHeight:1.15}}>${fmt(totalMensual)}</div>
+            {totalFijosMes>0&&<div style={{fontSize:11,color:GF_COLOR,marginTop:2}}>incluye ${fmt(totalFijosMes)} de fijos</div>}
+          </div>
+          <div style={{textAlign:"right"}}>
+            <div onClick={()=>{cargarHistorialSemanas();setVistaHistorial("semanas");}} style={{cursor:"pointer",marginBottom:6}}>
+              <div style={{fontSize:10,color:G.textSec}}>Semana</div>
+              <div style={{fontSize:15,fontWeight:700,color:G.text}}>${fmt(totalSemanal)}</div>
+            </div>
+            <div style={{fontSize:10,color:G.textSec}}>Hoy</div>
+            <div style={{fontSize:15,fontWeight:700,color:G.text}}>${fmt(totalHoy)}</div>
+          </div>
         </div>
-        <div onClick={()=>{cargarHistorialMeses();setVistaHistorial("meses");}}
-          style={{border:`1px solid ${G.border}`,borderRadius:4,padding:"12px",
-            background:G.surf,textAlign:"center",cursor:"pointer"}}>
-          <div style={{fontSize:9,color:G.textDim,letterSpacing:1,marginBottom:4}}>ESTE MES</div>
-          <div data-testid="total-mensual" style={{fontSize:18,fontWeight:700,color:G.gold}}>${fmt(totalMensual)}</div>
-          {totalFijosMes>0&&<div style={{fontSize:9,color:GF_COLOR,marginTop:3}}>incl. ${fmt(totalFijosMes)} fijos 🏠</div>}
-          <div style={{fontSize:9,color:G.textDim,marginTop:4}}>Ver historial →</div>
+        <div style={{marginTop:12}}>
+          <div style={{display:"flex",justifyContent:"space-between",fontSize:11,color:G.textSec,marginBottom:4}}>
+            <span>Gastos de vida</span>
+            <span style={{color:gastosVidaMes>FIN_GASTOS_VIDA_META?"#C9724C":G.text}}>${fmt(gastosVidaMes)} / ${fmt(FIN_GASTOS_VIDA_META)}</span>
+          </div>
+          <div style={{height:6,background:G.surf2,borderRadius:3,overflow:"hidden"}}>
+            <div style={{width:`${pctVida}%`,height:"100%",borderRadius:3,
+              background:pctVida>=100?"#C9724C":pctVida>=80?G.gold:"#7AB85A"}}/>
+          </div>
         </div>
       </div>
 
-      {/* Desglose por día de la semana actual */}
-      {diasSemana.length>0 && (
-        <div style={{border:`1px solid ${G.border}`,borderRadius:4,padding:"12px",
-          background:G.surf,marginBottom:14}}>
-          <div style={{fontSize:9,color:G.gold,letterSpacing:2,marginBottom:8}}>
-            ESTA SEMANA — DÍA A DÍA
-          </div>
-          {DIAS_ORDEN.filter(d=>semanaActual?.dias?.[d]).map(dia => {
-            const dData = semanaActual.dias[dia];
-            return (
-              <div key={dia} style={{padding:"5px 0",borderBottom:`1px solid ${G.border}`}}>
-                <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-                  <span style={{fontSize:12,fontWeight:600,color:G.text}}>{dia}</span>
-                  <span style={{fontSize:12,color:G.gold,fontWeight:700}}>${fmt(dData.total||0)}</span>
-                </div>
-                {(dData.items||[]).map((it,i) => (
-                  <div key={i} style={{display:"flex",justifyContent:"space-between",
-                    fontSize:10,color:G.textDim,paddingLeft:8}}>
-                    <span style={{textTransform:"capitalize"}}>{it.texto}
-                      {it.cantidad ? ` · ${it.cantidad}${VP_UNIDADES.find(u=>u.id===it.unidad)?.label}` : ""}
-                    </span>
-                    {it.monto ? <span>${fmt(it.monto)}</span> : null}
-                  </div>
-                ))}
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Ranking de sectores */}
-      <div style={{border:`1px solid ${G.border}`,borderRadius:4,background:G.surf,
-        padding:"12px",marginBottom:16}}>
-        <div style={{fontSize:9,color:G.gold,letterSpacing:2,marginBottom:10}}>RANKING DE HOY POR SECTOR</div>
-        {rankingSectores.map((s,i) => (
-          <div key={s.id} onClick={()=>setSectorActivo(s.id)}
-            style={{display:"flex",alignItems:"center",gap:8,padding:"7px 8px",
-              borderRadius:3,marginBottom:3,cursor:"pointer",
-              border:`1px solid ${s.color}22`,background:`${s.color}11`}}>
-            <span style={{fontSize:9,color:G.textDim,width:14,textAlign:"center",
-              fontFamily:"'Courier New',monospace"}}>{["I","II","III","IV","V"][i]}</span>
-            <span style={{fontSize:14}}>{s.emoji}</span>
-            <span style={{flex:1,fontSize:11,color:G.textSec}}>{s.label}</span>
-            {s.pend>0&&<span style={{fontSize:9,color:G.textDim}}>{s.pend} pend.</span>}
-            <span style={{fontSize:12,fontWeight:700,color:s.color,minWidth:60,textAlign:"right"}}>
-              ${fmt(s.total)}
-            </span>
-          </div>
+      {/* Pestañas */}
+      <div style={{display:"flex",background:G.surf2,borderRadius:10,padding:3,marginBottom:14,border:`1px solid ${G.border}`}}>
+        {[["lista",`🛒 Lista${items.filter(i=>!i.comprado).length?` · ${items.filter(i=>!i.comprado).length}`:""}`],["gastos","📊 Gastos"]].map(([id,label])=>(
+          <button key={id} onClick={()=>setTabCompras(id)}
+            style={{flex:1,padding:"10px",borderRadius:8,border:"none",cursor:"pointer",fontSize:13,
+              background:tabCompras===id?G.gold:"transparent",color:tabCompras===id?G.bg:G.textSec,fontWeight:tabCompras===id?700:500}}>
+            {label}
+          </button>
         ))}
       </div>
 
-      {/* Ranking del MES por categoría — compras por sector + gastos fijos del hogar */}
-      {rankingMes.length>0 && (
-        <div data-testid="ranking-mes" style={{border:`1px solid ${G.border}`,borderRadius:4,background:G.surf,
-          padding:"12px",marginBottom:16}}>
-          <div style={{fontSize:9,color:G.gold,letterSpacing:2,marginBottom:10}}>RANKING DEL MES POR CATEGORÍA</div>
-          {rankingMes.map((s,i) => (
-            <div key={s.id} onClick={()=>s.id==="fijos"?(onAbrirFijos&&onAbrirFijos()):setSectorActivo(s.id)}
-              style={{padding:"7px 8px",borderRadius:3,marginBottom:3,cursor:"pointer",
-                border:`1px solid ${s.color}22`,background:`${s.color}11`}}>
-              <div style={{display:"flex",alignItems:"center",gap:8}}>
-                <span style={{fontSize:9,color:G.textDim,width:14,textAlign:"center",
-                  fontFamily:"'Courier New',monospace"}}>{["I","II","III","IV","V","VI"][i]}</span>
-                <span style={{fontSize:14}}>{s.emoji}</span>
-                <span style={{flex:1,fontSize:11,color:G.textSec}}>{s.label}</span>
-                <span style={{fontSize:9,color:G.textDim}}>{totalMensual>0?Math.round(s.total/totalMensual*100):0}%</span>
-                <span style={{fontSize:12,fontWeight:700,color:s.color,minWidth:60,textAlign:"right"}}>${fmt(s.total)}</span>
-              </div>
-              {s.id==="fijos" && fijosPagadosLista.map(f=>(
-                <div key={f.id} style={{display:"flex",justifyContent:"space-between",fontSize:10,
-                  color:G.textDim,padding:"2px 0 0 36px"}}>
-                  <span>{f.emoji} {f.nombre}</span><span>${fmt(f.monto)}</span>
-                </div>
-              ))}
-            </div>
-          ))}
-          <div style={{display:"flex",justifyContent:"space-between",fontSize:11,borderTop:`1px solid ${G.border}`,
-            paddingTop:8,marginTop:6}}>
-            <span style={{color:G.textSec}}>Total del mes</span>
-            <span style={{color:G.gold,fontWeight:700}}>${fmt(totalMensual)}</span>
+      {tabCompras === "lista" ? (
+        <>
+          {/* Filtro por sector */}
+          <div style={{display:"flex",gap:6,marginBottom:12,overflowX:"auto",paddingBottom:2}}>
+            <button onClick={()=>setSectorActivo("todos")} style={chip(sectorActivo==="todos", G.gold)}>Todos</button>
+            {sectoresLista.map(s=>{
+              const n = items.filter(it=>it.sector===s.id&&!it.comprado).length;
+              return <button key={s.id} onClick={()=>setSectorActivo(s.id)} style={chip(sectorActivo===s.id, s.color)}>
+                {s.emoji} {s.label}{n?` ${n}`:""}
+              </button>;
+            })}
           </div>
-        </div>
-      )}
 
-      {/* Tabs sectores */}
-      <div style={{display:"flex",gap:4,marginBottom:12,overflowX:"auto"}}>
-        {VP_SECTORES_COMPRA.filter(s => !s.soloGasto).map(s => {
-          const active = sectorActivo===s.id;
-          return (
-            <button key={s.id} onClick={()=>setSectorActivo(s.id)}
-              style={{flex:1,whiteSpace:"nowrap",padding:"8px 6px",fontSize:11,cursor:"pointer",
-                border:`1px solid ${active?s.color:G.border}`,borderRadius:4,
-                background:active?`${s.color}18`:G.surf2,
-                color:active?s.color:G.textSec,fontWeight:active?600:400}}>
-              {s.emoji} {s.label}
-            </button>
-          );
-        })}
-      </div>
+          {/* Agregar a la lista */}
+          <div style={{...tarjeta,padding:"10px"}}>
+            <div style={{display:"flex",gap:6}}>
+              <input value={nuevo} onChange={e=>setNuevo(e.target.value)} onKeyDown={e=>e.key==="Enter"&&agregar()}
+                placeholder={`Agregar a ${sectorActivo==="todos"?"la lista":sectorInfo(sectorActivo).label}…`}
+                style={{...S.inp(false),flex:1,fontSize:16,padding:"10px"}}/>
+              <button onClick={agregar} aria-label="Agregar"
+                style={{width:46,borderRadius:8,background:G.gold,border:"none",color:G.bg,fontSize:22,cursor:"pointer",fontWeight:700}}>+</button>
+            </div>
+            {nuevo.trim() && (
+              <div style={{display:"flex",gap:6,marginTop:8,alignItems:"center"}}>
+                <input value={cantidadNueva} onChange={e=>setCantidadNueva(e.target.value)} onKeyDown={e=>e.key==="Enter"&&agregar()}
+                  placeholder="Cant. (opcional)" inputMode="decimal" style={{...S.inp(false),flex:1,textAlign:"center"}}/>
+                {VP_UNIDADES.map(u=>(
+                  <button key={u.id} onClick={()=>setUnidadNueva(u.id)} style={chip(unidadNueva===u.id, G.gold)}>{u.label}</button>
+                ))}
+              </div>
+            )}
+            {nuevo.trim() && sectorActivo==="todos" && (
+              <div style={{display:"flex",gap:6,marginTop:8,overflowX:"auto"}}>
+                {sectoresLista.map(s=>(
+                  <button key={s.id} onClick={()=>setSectorNuevo(s.id)} style={chip(sectorNuevo===s.id, s.color)}>{s.emoji} {s.label}</button>
+                ))}
+              </div>
+            )}
+          </div>
 
-      {/* Input agregar */}
-      <div style={{display:"flex",gap:6,marginBottom:6}}>
-        <input value={nuevo} onChange={e=>setNuevo(e.target.value)}
-          onKeyDown={e=>e.key==="Enter"&&agregar()}
-          placeholder={`Agregar a ${VP_SECTORES_COMPRA.find(s=>s.id===sectorActivo)?.label}...`}
-          style={{...S.inp(false),flex:1}}/>
-        <button onClick={agregar}
-          style={{padding:"8px 14px",borderRadius:3,background:G.gold,
-            border:"none",color:G.bg,fontSize:18,cursor:"pointer",fontWeight:700,lineHeight:1}}>
-          +
-        </button>
-      </div>
-      {esSectorAlimento && (
-        <div style={{display:"flex",gap:6,marginBottom:10}}>
-          <input value={cantidadNueva} onChange={e=>setCantidadNueva(e.target.value)}
-            onKeyDown={e=>e.key==="Enter"&&agregar()}
-            placeholder="Cant." type="text" inputMode="decimal"
-            style={{...S.inp(false),flex:1,textAlign:"center"}}/>
-          <select value={unidadNueva} onChange={e=>setUnidadNueva(e.target.value)}
-            style={{...S.inp(false),flex:1,cursor:"pointer",textAlign:"center"}}>
-            {VP_UNIDADES.map(u=><option key={u.id} value={u.id}>{u.label}</option>)}
-          </select>
-          <input value={montoNuevo} onChange={e=>setMontoNuevo(e.target.value)}
-            onKeyDown={e=>e.key==="Enter"&&agregar()}
-            placeholder="$" type="text" inputMode="decimal"
-            style={{...S.inp(false),flex:1,textAlign:"right"}}/>
-        </div>
-      )}
-      {!esSectorAlimento && (
-        <div style={{marginBottom:10}}>
-          <input value={montoNuevo} onChange={e=>setMontoNuevo(e.target.value)}
-            onKeyDown={e=>e.key==="Enter"&&agregar()}
-            placeholder="$ monto (opcional)" type="text" inputMode="decimal"
-            style={S.inp(false)}/>
-        </div>
-      )}
+          {loading ? (
+            <div style={{textAlign:"center",color:G.textSec,fontSize:12,padding:20}}>Cargando…</div>
+          ) : pendientesVista.length===0 && compradosVista.length===0 ? (
+            <div style={{textAlign:"center",color:G.textSec,fontSize:13,padding:"28px 10px",lineHeight:1.6}}>
+              <div style={{fontSize:30,marginBottom:6}}>🧺</div>
+              La lista está vacía. Agregá lo que tenés que comprar y tildalo cuando lo compres.
+            </div>
+          ) : (
+            <>
+              {pendientesVista.length>0 && (
+                <div style={{fontSize:11,color:G.textSec,margin:"4px 0 8px"}}>
+                  Por comprar · {pendientesVista.length} · tocá el círculo al comprar
+                </div>
+              )}
+              {pendientesVista.map(filaPendiente)}
 
-      {/* Total sector activo */}
-      {compradosSector.length>0 && (
-        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",
-          padding:"8px 12px",marginBottom:10,border:`1px solid ${G.border}`,borderRadius:4,
-          background:G.surf2}}>
-          <span style={{fontSize:11,color:G.textSec}}>Total comprado en este sector</span>
-          <span style={{fontSize:14,fontWeight:700,color:G.gold}}>${fmt(totalSector)}</span>
-        </div>
-      )}
-
-      {loading ? (
-        <div style={{textAlign:"center",color:G.textDim,fontSize:11,padding:20,letterSpacing:1,
-          fontFamily:"'Courier New',monospace"}}>CARGANDO...</div>
-      ) : itemsSector.length===0 ? (
-        <div style={{textAlign:"center",color:G.textDim,fontSize:12,padding:30}}>
-          Sin productos en este sector. Agregá el primero.
-        </div>
+              {compradosVista.length>0&&(
+                <div style={{...tarjeta,marginTop:12,padding:"10px 12px"}}>
+                  <div onClick={()=>setVerComprados(v=>!v)} style={{display:"flex",justifyContent:"space-between",alignItems:"center",cursor:"pointer"}}>
+                    <span style={{fontSize:12,color:G.textSec}}>✓ Comprado hoy · {compradosVista.length}</span>
+                    <span style={{fontSize:14,fontWeight:700,color:G.gold}}>${fmt(totalCompradosVista)} {verComprados?"▴":"▾"}</span>
+                  </div>
+                  {verComprados && (
+                    <>
+                      {compradosVista.map(it=>(
+                        <div key={it.id} style={{display:"flex",alignItems:"center",gap:10,padding:"8px 0",borderTop:`1px solid ${G.border}`,marginTop:6}}>
+                          <button onClick={()=>toggleComprado(it.id)} aria-label={`Desmarcar ${it.texto}`}
+                            style={{width:22,height:22,borderRadius:11,flexShrink:0,cursor:"pointer",background:"#7AB85A",border:"none",
+                              color:G.bg,fontSize:12,fontWeight:700}}>✓</button>
+                          <span style={{flex:1,fontSize:13,color:G.textSec,textDecoration:"line-through",textTransform:"capitalize"}}>{it.texto}</span>
+                          {it.monto?<span style={{fontSize:12,color:G.gold}}>${fmt(it.monto)}</span>:null}
+                        </div>
+                      ))}
+                      <button onClick={()=>persistirActivos(items.filter(it=>!(it.comprado&&compradosVista.includes(it))))}
+                        style={{marginTop:8,fontSize:11,color:G.textSec,background:"none",border:"none",cursor:"pointer",textDecoration:"underline"}}>
+                        Sacar los comprados de la lista
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </>
       ) : (
         <>
-          {/* Pendientes */}
-          {pendientesSector.map(it => (
-            <div key={it.id}
-              style={{display:"flex",alignItems:"center",gap:10,padding:"10px 12px",
-                border:`1px solid ${G.border}`,borderRadius:4,marginBottom:5,background:G.surf}}>
-              <div onClick={()=>toggleComprado(it.id)}
-                style={{width:18,height:18,borderRadius:2,flexShrink:0,cursor:"pointer",
-                  border:`1.5px solid ${G.textDim}`,background:"transparent",
-                  touchAction:"manipulation"}}/>
-              <div style={{flex:1,minWidth:0}}>
-                <div style={{fontSize:13,color:G.text}}>{it.texto}</div>
-                {it.cantidad!=null&&<div style={{fontSize:10,color:G.textDim,marginTop:1}}>
-                  {it.cantidad} {VP_UNIDADES.find(u=>u.id===it.unidad)?.label}
-                </div>}
-              </div>
-              <input defaultValue={it.monto??""} onBlur={e=>editarMonto(it.id,e.target.value)}
-                onKeyDown={e=>{if(e.key==="Enter"){editarMonto(it.id,e.target.value);e.target.blur();}}}
-                placeholder="$" type="text" inputMode="decimal"
-                style={{width:64,fontSize:12,padding:"4px 6px",textAlign:"right",
-                  border:`1px solid ${G.border}`,borderRadius:3,background:G.surf2,
-                  color:G.gold,outline:"none",fontFamily:"inherit"}}/>
-              <button onClick={()=>eliminar(it.id)}
-                style={{background:"none",border:"none",color:G.textDim,fontSize:16,cursor:"pointer",padding:"0 4px",lineHeight:1}}>×</button>
-            </div>
-          ))}
+          <button onClick={()=>{try{window.dispatchEvent(new CustomEvent("vp-abrir-gasto"));}catch(e){}}}
+            style={{width:"100%",padding:"13px",borderRadius:10,marginBottom:12,cursor:"pointer",fontSize:14,fontWeight:700,
+              background:G.goldDim,border:`1px dashed ${G.gold}`,color:G.gold}}>
+            + Cargar un gasto
+          </button>
 
-          {/* Comprados — tachados */}
-          {compradosSector.length>0&&(
-            <>
-              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",margin:"16px 0 8px"}}>
-                <div style={{fontSize:9,color:G.textDim,letterSpacing:2}}>COMPRADOS HOY</div>
-                <button onClick={()=>limpiarComprados(sectorActivo)}
-                  style={{fontSize:10,color:G.textDim,background:"none",border:"none",
-                    cursor:"pointer",textDecoration:"underline",letterSpacing:.5}}>
-                  Limpiar lista
-                </button>
-              </div>
-              {compradosSector.map(it => (
-                <div key={it.id}
-                  style={{display:"flex",alignItems:"center",gap:10,padding:"10px 12px",
-                    border:`1px solid ${G.border}`,borderRadius:4,marginBottom:5,
-                    background:G.surf2,opacity:.6}}>
-                  <div onClick={()=>toggleComprado(it.id)}
-                    style={{width:18,height:18,borderRadius:2,flexShrink:0,cursor:"pointer",
-                      border:`1.5px solid ${G.gold}`,background:G.gold,
-                      display:"flex",alignItems:"center",justifyContent:"center",
-                      fontSize:11,color:G.bg,fontWeight:700,touchAction:"manipulation"}}>✓</div>
-                  <div style={{flex:1,minWidth:0}}>
-                    <div style={{fontSize:13,color:G.textSec,textDecoration:"line-through"}}>{it.texto}</div>
-                    {it.cantidad!=null&&<div style={{fontSize:10,color:G.textDim,marginTop:1}}>
-                      {it.cantidad} {VP_UNIDADES.find(u=>u.id===it.unidad)?.label}
-                    </div>}
-                    {it.fechaComprado&&<div style={{fontSize:9,color:G.textDim}}>
-                      {vpDiaNombre(it.fechaComprado)} {vpFechaCorta(it.fechaComprado)}
-                    </div>}
+          {/* Semana en barras */}
+          <div style={tarjeta}>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"baseline"}}>
+              <div style={titulo}>ESTA SEMANA</div>
+              <button onClick={()=>{cargarHistorialSemanas();setVistaHistorial("semanas");}}
+                style={{fontSize:11,color:G.textSec,background:"none",border:"none",cursor:"pointer",textDecoration:"underline"}}>Semanas anteriores</button>
+            </div>
+            <div style={{display:"flex",alignItems:"flex-end",gap:6,height:90}}>
+              {DIAS_ORDEN.map(d=>{
+                const v = semanaActual?.dias?.[d]?.total || 0;
+                const esHoy = d===hoyNombre;
+                return (
+                  <div key={d} style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"flex-end",height:"100%"}}>
+                    {v>0&&<div style={{fontSize:8,color:G.textSec,marginBottom:2}}>{v>=1000?`${Math.round(v/1000)}k`:fmt(v)}</div>}
+                    <div style={{width:"100%",maxWidth:26,height:Math.max(3,v/maxDia*62),borderRadius:"4px 4px 0 0",
+                      background:esHoy?G.gold:v?`${G.gold}66`:G.surf2}}/>
                   </div>
-                  {it.monto!=null&&<span style={{fontSize:12,color:G.gold,fontWeight:600}}>${fmt(it.monto)}</span>}
-                  <button onClick={()=>eliminar(it.id)}
-                    style={{background:"none",border:"none",color:G.textDim,fontSize:16,cursor:"pointer",padding:"0 4px",lineHeight:1}}>×</button>
+                );
+              })}
+            </div>
+            <div style={{display:"flex",gap:6,marginTop:4}}>
+              {DIAS_ORDEN.map(d=><div key={d} style={{flex:1,textAlign:"center",fontSize:10,color:d===hoyNombre?G.gold:G.textSec,fontWeight:d===hoyNombre?700:400}}>{d}</div>)}
+            </div>
+          </div>
+
+          {/* Últimos gastos */}
+          <div style={tarjeta}>
+            <div style={titulo}>ÚLTIMOS GASTOS</div>
+            {ultimos.length===0 ? (
+              <div style={{fontSize:12,color:G.textSec}}>Todavía no cargaste gastos esta semana.</div>
+            ) : (verTodosGastos ? ultimos : ultimos.slice(0,8)).map(it=>{
+              const sc = sectorInfo(it.sector);
+              return (
+                <div key={it.k} style={{display:"flex",alignItems:"center",gap:10,padding:"8px 0",borderTop:`1px solid ${G.border}`}}>
+                  <div style={{width:32,height:32,borderRadius:16,background:`${sc.color}22`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:15,flexShrink:0}}>{sc.emoji}</div>
+                  <div style={{flex:1,minWidth:0}}>
+                    <div style={{fontSize:13,color:G.text,textTransform:"capitalize",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{it.texto}</div>
+                    <div style={{fontSize:10,color:G.textSec}}>{it.dia===hoyNombre?"Hoy":it.dia}{it.ts?` · ${vpFechaCorta(it.ts)}`:""} · {sc.label}</div>
+                  </div>
+                  <span style={{fontSize:14,fontWeight:700,color:G.text}}>${fmt(it.monto||0)}</span>
+                </div>
+              );
+            })}
+            {ultimos.length>8&&(
+              <button onClick={()=>setVerTodosGastos(v=>!v)} style={{marginTop:6,fontSize:11,color:G.textSec,background:"none",border:"none",cursor:"pointer",textDecoration:"underline"}}>
+                {verTodosGastos?"Ver menos":`Ver los ${ultimos.length} de la semana`}
+              </button>
+            )}
+          </div>
+
+          {/* Mes por categoría */}
+          {rankingMes.length>0 && (
+            <div data-testid="ranking-mes" style={tarjeta}>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"baseline"}}>
+                <div style={titulo}>EL MES POR CATEGORÍA</div>
+                <button onClick={()=>{cargarHistorialMeses();setVistaHistorial("meses");}}
+                  style={{fontSize:11,color:G.textSec,background:"none",border:"none",cursor:"pointer",textDecoration:"underline"}}>Meses anteriores</button>
+              </div>
+              {rankingMes.map(s=>(
+                <div key={s.id} onClick={()=>s.id==="fijos"&&onAbrirFijos&&onAbrirFijos()} style={{marginBottom:10,cursor:s.id==="fijos"?"pointer":"default"}}>
+                  <div style={{display:"flex",justifyContent:"space-between",fontSize:12,marginBottom:4}}>
+                    <span style={{color:G.text}}>{s.emoji} {s.label}{s.id==="fijos"?" ›":""}</span>
+                    <span style={{color:G.text,fontWeight:700}}>${fmt(s.total)} <span style={{color:G.textSec,fontWeight:400,fontSize:10}}>{totalMensual>0?Math.round(s.total/totalMensual*100):0}%</span></span>
+                  </div>
+                  <div style={{height:7,background:G.surf2,borderRadius:4,overflow:"hidden"}}>
+                    <div style={{width:`${s.total/maxMes*100}%`,height:"100%",background:s.color,borderRadius:4}}/>
+                  </div>
                 </div>
               ))}
-            </>
+              <div style={{display:"flex",justifyContent:"space-between",fontSize:12,borderTop:`1px solid ${G.border}`,paddingTop:8,marginTop:4}}>
+                <span style={{color:G.textSec}}>Total del mes</span>
+                <span style={{color:G.gold,fontWeight:700}}>${fmt(totalMensual)}</span>
+              </div>
+            </div>
           )}
         </>
       )}
     </div>
   );
 }
-
 // ═══════════════════════════════════════════════════════════════════════════════
 // STOCK — visualización de productos disponibles, editable manualmente
 // Se alimenta automáticamente desde Compras al marcar items como comprados.
