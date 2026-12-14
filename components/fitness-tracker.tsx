@@ -9209,17 +9209,39 @@ function vpErrorLogin(code) {
   return "No se pudo entrar. Probá de nuevo";
 }
 
+const ACC_LS_EMAIL = "vp_ultimo_email";
+
 function AccesoScreen() {
-  const [email, setEmail] = useState("");
+  // Recuerda el último email usado en este dispositivo
+  const [email, setEmail] = useState(() => { try { return localStorage.getItem(ACC_LS_EMAIL) || ""; } catch(e) { return ""; } });
   const [pass, setPass]   = useState("");
   const [err, setErr]     = useState("");
   const [enviando, setEnviando] = useState(false);
+
+  // Si el navegador tiene la contraseña guardada (Google Password Manager), la propone
+  useEffect(() => {
+    try {
+      if (!window.PasswordCredential || !navigator.credentials) return;
+      navigator.credentials.get({ password:true, mediation:"optional" }).then(c => {
+        if (c && c.type === "password") { setEmail(c.id); if (c.password) setPass(c.password); }
+      }).catch(() => {});
+    } catch(e) {}
+  }, []);
 
   async function entrar(e) {
     e?.preventDefault?.();
     if (!email.trim() || !pass) { setErr("Completá email y contraseña"); return; }
     setEnviando(true); setErr("");
-    try { await signInWithEmailAndPassword(auth, email.trim(), pass); }
+    try {
+      await signInWithEmailAndPassword(auth, email.trim(), pass);
+      try { localStorage.setItem(ACC_LS_EMAIL, email.trim()); } catch(e) {}
+      // Ofrece guardar la contraseña en el gestor del navegador (Chrome/Android)
+      try {
+        if (window.PasswordCredential && navigator.credentials) {
+          await navigator.credentials.store(new window.PasswordCredential({ id:email.trim(), password:pass, name:email.trim() }));
+        }
+      } catch(e) {}
+    }
     catch (e) { setErr(vpErrorLogin(e?.code)); }
     setEnviando(false);
   }
@@ -9227,13 +9249,13 @@ function AccesoScreen() {
   return (
     <div style={{minHeight:"100vh",background:"#000",display:"flex",alignItems:"center",justifyContent:"center",
       padding:"24px 16px",fontFamily:"system-ui,sans-serif"}}>
-      <form onSubmit={entrar} style={{width:"100%",maxWidth:340}}>
+      <form onSubmit={entrar} method="post" action="#" autoComplete="on" style={{width:"100%",maxWidth:340}}>
         <div style={{fontSize:10,color:G.gold,letterSpacing:4,textAlign:"center",marginBottom:6}}>ACCESO PRIVADO</div>
         <div style={{fontSize:13,color:G.textSec,textAlign:"center",marginBottom:24}}>Entrá con tu cuenta para ver tus datos</div>
-        <input type="email" autoComplete="username" inputMode="email" placeholder="Email"
+        <input type="email" name="email" id="email" autoComplete="username" inputMode="email" placeholder="Email"
           value={email} onChange={e=>setEmail(e.target.value)}
           style={{...S.inp(false),width:"100%",boxSizing:"border-box",fontSize:16,padding:"12px",marginBottom:10}}/>
-        <input type="password" autoComplete="current-password" placeholder="Contraseña"
+        <input type="password" name="password" id="password" autoComplete="current-password" placeholder="Contraseña" autoFocus={!!email}
           value={pass} onChange={e=>setPass(e.target.value)}
           style={{...S.inp(false),width:"100%",boxSizing:"border-box",fontSize:16,padding:"12px",marginBottom:14}}/>
         <button type="submit" disabled={enviando}
