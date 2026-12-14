@@ -1,4 +1,4 @@
-import type { Metadata } from 'next'
+import type { Metadata, Viewport } from 'next'
 import { Geist, Geist_Mono } from 'next/font/google'
 import { Analytics } from '@vercel/analytics/next'
 import './globals.css'
@@ -10,6 +10,7 @@ export const metadata: Metadata = {
   title: 'Control de Proceso - Medialunas',
   description: 'Sistema de control de calidad para produccion de medialunas',
   generator: 'v0.app',
+  appleWebApp: { capable: true, title: 'Mi plan', statusBarStyle: 'black-translucent' },
   icons: {
     icon: [
       {
@@ -27,6 +28,10 @@ export const metadata: Metadata = {
     ],
     apple: '/apple-icon.png',
   },
+}
+
+export const viewport: Viewport = {
+  themeColor: '#0a0a0a',
 }
 
 export default function RootLayout({

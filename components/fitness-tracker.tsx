@@ -1388,7 +1388,10 @@ const VP_SECTORES_COMPRA = [
   { id:"comida_afuera", label:"Comida afuera", emoji:"🍔", color:"#D98E4C", soloGasto:true },
   { id:"salud",         label:"Salud",         emoji:"💊", color:"#5FB38A", soloGasto:true },
   { id:"salidas",       label:"Salidas",       emoji:"🎉", color:"#C96FA8", soloGasto:true },
-  { id:"otros",         label:"Otros",         emoji:"📦", color:"#8A8A8A", soloGasto:true },
+  { id:"otros",         label:"Varios",        emoji:"📦", color:"#8A8A8A", soloGasto:true },
+  { id:"imprevistos",   label:"Imprevistos",   emoji:"⚠️", color:"#B5A04C", soloGasto:true },
+  // Gastos de la casa de Ituzaingó (impuestos, arreglos): no cuentan como gastos de vida
+  { id:"casa_ituzaingo", label:"Casa Ituzaingó", emoji:"🏡", color:"#6FA3A0", soloGasto:true },
 ];
 
 // ── Helpers de tiempo para compras ───────────────────────────────────────────
@@ -4488,7 +4491,7 @@ function VpTablaNutricional({ onBack }) {
 // ═══════════════════════════════════════════════════════════════════════════════
 // PANTALLA DE SELECCIÓN — 5 PILARES
 // ═══════════════════════════════════════════════════════════════════════════════
-function VpSelector({ onSelect, onSelectHoy, onSelectCompras, onSelectLogros, onSelectPlan, onSelectFijos, onSelectFinanzas, onSelectPreparar }) {
+function VpSelector({ onSelect, onSelectHoy, onSelectCompras, onSelectLogros, onSelectPlan, onSelectFijos, onSelectFinanzas, onSelectPreparar, onAccionAviso }) {
   const [codigo, setCodigo] = useState("");
   const [err, setErr]       = useState("");
   const [scores, setScores] = useState({});
@@ -4579,6 +4582,8 @@ function VpSelector({ onSelect, onSelectHoy, onSelectCompras, onSelectLogros, on
         <div style={{fontSize:9,color:G.textDim,letterSpacing:3}}>14.06.2026 · SISTEMA ACTIVO</div>
         <div style={{width:1,height:20,background:`linear-gradient(to bottom,${G.gold},transparent)`,margin:"12px auto 0"}}/>
       </div>
+
+      {onAccionAviso && <VpAvisosPanel onAccion={onAccionAviso}/>}
 
       {/* Botón HOY — acceso directo al día actual sin navegar mes/semana */}
       <div style={{display:"flex",gap:6,marginBottom:20}}>
@@ -9168,11 +9173,21 @@ function FinFila({ label, valor, signo, color, fuerte }) {
   );
 }
 
-// ── TOPES POR CATEGORÍA ─────────────────────────────────────────────────────
-// Tope mensual por categoría de gasto variable, con semáforo:
-// verde < 80% · amarillo 80–100% · rojo > 100%.
+// ── TOPES POR RUBRO ─────────────────────────────────────────────────────────
+// Topes del "Plan agresivo" (plan del depto, dic-2026), agrupados por rubro.
+// Semáforo: verde < 80% · amarillo 80–100% · rojo > 100%. "Casa Ituzaingó" no es gasto de vida.
 const FIN_TOPES_PATH = "vida_personal/_finanzas/topes/actual";
 const FIN_LS_TOPES = "fin_topes_v1";
+const FIN_GRUPOS = [
+  { id:"comida",      label:"Súper y comida",   emoji:"🛒", sectores:["supermercado","verduleria","carniceria"], tope:380000 },
+  { id:"transporte",  label:"Transporte",       emoji:"🚗", sectores:["auto"],                                   tope:90000 },
+  { id:"salidas",     label:"Salidas y delivery", emoji:"🎉", sectores:["comida_afuera","salidas"],            tope:80000 },
+  { id:"varios",      label:"Varios",           emoji:"📦", sectores:["otros","pendientes"],                     tope:70000 },
+  { id:"imprevistos", label:"Imprevistos y salud", emoji:"⚠️", sectores:["imprevistos","salud"],               tope:80000 },
+];
+const FIN_SECTOR_CASA = "casa_ituzaingo";
+const FIN_GASTOS_VIDA_META = 800000;
+
 async function finGastoPorSector(mid) {
   if (!firebaseOk) return {};
   const sm = await getDoc(doc(db, vpComprasMesPath(mid)));
@@ -9188,6 +9203,24 @@ async function finGastoPorSector(mid) {
     }));
   });
   return tot;
+}
+// Topes guardados por rubro; si no hay, los del plan
+async function finLeerTopes() {
+  const t = await gfLeer(FIN_TOPES_PATH, FIN_LS_TOPES, null);
+  const guardados = t?.grupos || null;
+  const out = {};
+  FIN_GRUPOS.forEach(g => { out[g.id] = guardados && guardados[g.id] != null ? guardados[g.id] : g.tope; });
+  return { topes:out, delPlan:!guardados };
+}
+function finResumenGrupos(gasto, topes) {
+  return FIN_GRUPOS.map(g => {
+    const gastado = g.sectores.reduce((a, s) => a + (gasto?.[s] || 0), 0);
+    const tope = topes?.[g.id] || 0;
+    return { ...g, gastado, tope, ratio: tope ? gastado / tope : 0 };
+  });
+}
+function finGastosVida(gasto) {
+  return Object.entries(gasto || {}).reduce((a, [s, v]) => s === FIN_SECTOR_CASA ? a : a + v, 0);
 }
 function finSemaforo(gastado, tope) {
   if (!tope) return { color:G.textDim, emoji:"⚪" };
@@ -9208,7 +9241,7 @@ function FinTopes({ mid }) {
     window.addEventListener("vp-gasto", re);
     return () => window.removeEventListener("vp-gasto", re);
   }, []);
-  useEffect(() => { gfLeer(FIN_TOPES_PATH, FIN_LS_TOPES, { topes:{} }).then(t => setTopes(t.topes || {})); }, []);
+  useEffect(() => { finLeerTopes().then(t => setTopes(t.topes)).catch(() => setTopes({})); }, []);
   useEffect(() => {
     let vivo = true; setGasto(null);
     finGastoPorSector(mid).then(g => { if (vivo) setGasto(g); }).catch(() => { if (vivo) setGasto({}); });
@@ -9217,43 +9250,42 @@ function FinTopes({ mid }) {
 
   function abrirEdicion() {
     const f = {};
-    VP_SECTORES_COMPRA.forEach(sc => { f[sc.id] = topes?.[sc.id] ? gfFmt(topes[sc.id]) : ""; });
+    FIN_GRUPOS.forEach(g => { f[g.id] = topes?.[g.id] ? gfFmt(topes[g.id]) : ""; });
     setForm(f); setEditando(true);
   }
   async function guardar() {
     const t = {};
-    Object.entries(form).forEach(([k, val]) => { const n = gfMonto(val); if (n) t[k] = n; });
-    await gfEscribir(FIN_TOPES_PATH, FIN_LS_TOPES, { topes:t });
+    FIN_GRUPOS.forEach(g => { t[g.id] = gfMonto(form[g.id]); });
+    await gfEscribir(FIN_TOPES_PATH, FIN_LS_TOPES, { grupos:t });
     setTopes(t); setEditando(false);
+    try { window.dispatchEvent(new CustomEvent("vp-avisos")); } catch(e) {}
   }
 
-  const filas = VP_SECTORES_COMPRA.map(sc => ({ ...sc, gastado:gasto?.[sc.id] || 0, tope:topes?.[sc.id] || 0 }))
-    .filter(f => f.gastado > 0 || f.tope > 0)
-    .sort((a, b) => (b.tope ? b.gastado / b.tope : -1) - (a.tope ? a.gastado / a.tope : -1));
+  const filas = topes && gasto ? finResumenGrupos(gasto, topes) : [];
+  const vida = finGastosVida(gasto);
+  const casa = gasto?.[FIN_SECTOR_CASA] || 0;
 
   return (
     <div style={{ ...S.card, padding:"14px" }}>
       <div style={{ display:"flex", justifyContent:"space-between", alignItems:"baseline", marginBottom:10 }}>
-        <div style={{ fontSize:9, color:G.gold, letterSpacing:2 }}>TOPES POR CATEGORÍA</div>
+        <div style={{ fontSize:9, color:G.gold, letterSpacing:2 }}>TOPES POR RUBRO</div>
         {!editando && topes && (
           <button onClick={abrirEdicion}
-            style={{ background:"none", border:"none", color:G.textSec, fontSize:11, textDecoration:"underline", cursor:"pointer" }}>
-            {Object.keys(topes).length ? "Editar" : "Poner topes"}
-          </button>
+            style={{ background:"none", border:"none", color:G.textSec, fontSize:11, textDecoration:"underline", cursor:"pointer" }}>Editar</button>
         )}
       </div>
       {editando ? (
         <>
-          {VP_SECTORES_COMPRA.map(sc => (
-            <div key={sc.id} style={{ display:"flex", alignItems:"center", gap:8, marginBottom:6 }}>
-              <span style={{ flex:1, fontSize:13, color:G.text }}>{sc.emoji} {sc.label}</span>
-              <input value={form[sc.id] || ""} inputMode="decimal" placeholder="Sin tope"
-                onChange={e => setForm(f => ({ ...f, [sc.id]: e.target.value }))}
+          {FIN_GRUPOS.map(g => (
+            <div key={g.id} style={{ display:"flex", alignItems:"center", gap:8, marginBottom:6 }}>
+              <span style={{ flex:1, fontSize:13, color:G.text }}>{g.emoji} {g.label}</span>
+              <input value={form[g.id] || ""} inputMode="decimal" placeholder="Sin tope"
+                onChange={e => setForm(f => ({ ...f, [g.id]: e.target.value }))}
                 style={{ ...S.inp(false), width:120, fontSize:14, textAlign:"right" }}/>
             </div>
           ))}
           <div style={{ fontSize:10, color:G.textSec, margin:"6px 0 10px", lineHeight:1.5 }}>
-            Plan base: súper y comida $450.000 · salidas y delivery $150.000 · transporte $100.000.
+            Plan agresivo: súper $380.000 · transporte $90.000 · salidas $80.000 · varios $70.000 · imprevistos $80.000.
           </div>
           <div style={{ display:"flex", gap:8 }}>
             <button onClick={() => setEditando(false)} style={{ ...S.btn(false, false), flex:1 }}>Cancelar</button>
@@ -9262,101 +9294,254 @@ function FinTopes({ mid }) {
         </>
       ) : gasto === null || topes === null ? (
         <div style={{ fontSize:12, color:G.textSec }}>Cargando…</div>
-      ) : filas.length === 0 ? (
-        <div style={{ fontSize:12, color:G.textSec }}>Sin gastos variables este mes.</div>
-      ) : filas.map(f => {
-        const sem = finSemaforo(f.gastado, f.tope);
-        const pct = f.tope ? Math.min(100, f.gastado / f.tope * 100) : 0;
-        return (
-          <div key={f.id} style={{ marginBottom:10 }}>
-            <div style={{ display:"flex", justifyContent:"space-between", fontSize:12, marginBottom:4 }}>
-              <span style={{ color:G.text }}>{f.tope ? sem.emoji : ""} {f.emoji} {f.label}</span>
-              <span style={{ color:sem.color === G.textDim ? G.textSec : sem.color, fontWeight:600 }}>
-                ${gfFmt(f.gastado)}{f.tope ? <span style={{ color:G.textSec, fontWeight:400 }}> / ${gfFmt(f.tope)}</span> : ""}
-              </span>
-            </div>
-            {f.tope > 0 && (
-              <div style={{ height:6, background:G.surf2, borderRadius:3, overflow:"hidden" }}>
-                <div style={{ width:`${pct}%`, height:"100%", background:sem.color }}/>
-              </div>
-            )}
+      ) : (
+        <>
+          <div style={{ display:"flex", justifyContent:"space-between", fontSize:13, marginBottom:4 }}>
+            <span style={{ color:G.text, fontWeight:600 }}>Gastos de vida</span>
+            <span style={{ color: vida > FIN_GASTOS_VIDA_META ? "#C9724C" : G.text, fontWeight:700 }}>
+              ${gfFmt(vida)} <span style={{ color:G.textSec, fontWeight:400 }}>/ ${gfFmt(FIN_GASTOS_VIDA_META)}</span>
+            </span>
           </div>
-        );
-      })}
+          {casa > 0 && <div style={{ fontSize:10, color:G.textSec, marginBottom:6 }}>Aparte, casa de Ituzaingó: ${gfFmt(casa)}</div>}
+          <div style={{ height:1, background:G.border, margin:"8px 0 10px" }}/>
+          {filas.map(f => {
+            const sem = finSemaforo(f.gastado, f.tope);
+            const pct = f.tope ? Math.min(100, f.gastado / f.tope * 100) : 0;
+            return (
+              <div key={f.id} style={{ marginBottom:10 }}>
+                <div style={{ display:"flex", justifyContent:"space-between", fontSize:12, marginBottom:4 }}>
+                  <span style={{ color:G.text }}>{f.tope ? sem.emoji : ""} {f.emoji} {f.label}</span>
+                  <span style={{ color:sem.color === G.textDim ? G.textSec : sem.color, fontWeight:600 }}>
+                    ${gfFmt(f.gastado)}{f.tope ? <span style={{ color:G.textSec, fontWeight:400 }}> / ${gfFmt(f.tope)}</span> : ""}
+                  </span>
+                </div>
+                {f.tope > 0 && (
+                  <div style={{ height:6, background:G.surf2, borderRadius:3, overflow:"hidden" }}>
+                    <div style={{ width:`${pct}%`, height:"100%", background:sem.color }}/>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </>
+      )}
     </div>
   );
 }
 
-// ── META DEPTO ──────────────────────────────────────────────────────────────
-// Valores iniciales tomados del "Plan 12 meses: mi primer dpto propio" (dic-2026):
-// ahorro de $1.300.000/mes y unos USD 11.000 en 12 meses, dólar a $1.650. Todo editable.
+// ── META DEPTO (plan dic-2026: conservar Ituzaingó, segunda vivienda) ─────────
+// Meta USD 17.000 a junio 2028, hito USD 12.400 a diciembre 2027.
+// El progreso se mide en dólares comprados, cada compra con su tipo de cambio.
 const FIN_META_PATH = "vida_personal/_finanzas/meta/actual";
 const FIN_LS_META = "fin_meta_v1";
-const FIN_META_DEFAULT = { ahorroInicial:0, metaMensual:1300000, objetivoUSD:11000, tipoCambio:1650, mesInicio:"2026-12" };
+const FIN_DOLARES_PATH = "vida_personal/_finanzas/dolares/lista";
+const FIN_LS_DOLARES = "fin_dolares_v1";
+const FIN_CRONO_PATH = "vida_personal/_finanzas/cronograma/estado";
+const FIN_LS_CRONO = "fin_crono_v1";
+const FIN_META_VERSION = 2;
+const FIN_META_DEFAULT = {
+  version:FIN_META_VERSION, objetivoUSD:17000, fechaObjetivo:"2028-06", hitoUSD:12400, fechaHito:"2027-12",
+  usdInicial:0, tipoCambio:1650, metaMensual:1500000, mesInicio:"2027-01",
+  diaCobroSueldo:1, diaCobroAlquiler:10, ahorroInicial:0,
+};
+// Cronograma del plan: dólares acumulados esperados y tareas de cada mes
+const FIN_CRONOGRAMA = [
+  { mid:"2027-01", usd:1300, tareas:[
+    { id:"c01a", txt:"Pasar el sueldo a Banco Nación" },
+    { id:"c01b", txt:"Preguntar en Nación y Provincia las 4 preguntas del plan" },
+    { id:"c01c", txt:"Declarar el alquiler de Ituzaingó en ARCA con un contador" },
+    { id:"c01d", txt:"Cargar topes y meta en la app" } ] },
+  { mid:"2027-02", usd:2200, tareas:[
+    { id:"c02a", txt:"Revisar la Central de Deudores del BCRA" },
+    { id:"c02b", txt:"Ordenar papeles de la casa: escritura, impuestos al día, sin deudas" } ] },
+  { mid:"2027-03", usd:3100, tareas:[ { id:"c03a", txt:"Decidir camino 1 (segunda vivienda) o 2 (garantía de la casa)" } ] },
+  { mid:"2027-04", usd:4000, tareas:[ { id:"c04a", txt:"Recorrer Haedo, Ramos Mejía, El Palomar, Villa Ballester y San Andrés" } ] },
+  { mid:"2027-05", usd:4900, tareas:[ { id:"c05a", txt:"Anotar precios reales de cierre de monoambientes y 2 ambientes" } ] },
+  { mid:"2027-06", usd:6400, tareas:[ { id:"c06a", txt:"Aguinaldo entero a dólares" }, { id:"c06b", txt:"Revisión de mitad de plan" } ] },
+  { mid:"2027-07", usd:7300, tareas:[] },
+  { mid:"2027-08", usd:8200, tareas:[] },
+  { mid:"2027-09", usd:9100, tareas:[ { id:"c09a", txt:"Si vas por el camino 2: tasar la casa y buscar dpto" }, { id:"c09b", txt:"Pedir presupuesto a una escribanía" } ] },
+  { mid:"2027-10", usd:10000, tareas:[] },
+  { mid:"2027-11", usd:10900, tareas:[] },
+  { mid:"2027-12", usd:12400, tareas:[ { id:"c12a", txt:"Aguinaldo a dólares" }, { id:"c12b", txt:"Hito: USD 12.400" } ] },
+  { mid:"2028-01", usd:13300, tareas:[ { id:"c13a", txt:"Publicar Ituzaingó para el próximo inquilino" } ] },
+  { mid:"2028-02", usd:14200, tareas:[ { id:"c14a", txt:"Simular el crédito con el alquiler nuevo" } ] },
+  { mid:"2028-03", usd:15100, tareas:[ { id:"c15a", txt:"Arreglos mínimos en la casa" }, { id:"c15b", txt:"Contrato nuevo por escrito y declarado" } ] },
+  { mid:"2028-04", usd:16000, tareas:[ { id:"c16a", txt:"Pedir la aprobación en Banco Nación con el contrato nuevo" }, { id:"c16b", txt:"Buscar dptos aptos crédito" } ] },
+  { mid:"2028-05", usd:16900, tareas:[ { id:"c17a", txt:"Reservar el dpto elegido; el banco tasa y aprueba" } ] },
+  { mid:"2028-06", usd:17500, tareas:[ { id:"c18a", txt:"Aguinaldo para los gastos de escritura" }, { id:"c18b", txt:"Escriturar y mudarte" } ] },
+];
+function finCronoMes(mid) { return FIN_CRONOGRAMA.find(c => c.mid === mid) || null; }
+// Dólares esperados a fin de un mes según el cronograma (0 antes de empezar)
+function finCurvaUSD(mid) {
+  if (mid < FIN_CRONOGRAMA[0].mid) return 0;
+  let ult = 0;
+  for (const c of FIN_CRONOGRAMA) { if (c.mid <= mid) ult = c.usd; }
+  return ult;
+}
+
 async function finLeerMeta() {
   const m = await gfLeer(FIN_META_PATH, FIN_LS_META, null);
-  return { ...FIN_META_DEFAULT, ...(m || {}), configurada: !!m };
+  const actualizada = !!m && m.version === FIN_META_VERSION;
+  // Si es la meta vieja (v1), se muestran los valores del plan nuevo hasta que se guarde
+  return { ...FIN_META_DEFAULT, ...(actualizada ? m : {}), usdInicial: m?.usdInicial || 0,
+    ahorroInicial: m?.ahorroInicial || 0, configurada: actualizada, vieja: !!m && !actualizada };
+}
+async function finGuardarMeta(meta) {
+  const { configurada, vieja, ...data } = meta;
+  const ok = await gfEscribir(FIN_META_PATH, FIN_LS_META, { ...data, version:FIN_META_VERSION });
+  try { window.dispatchEvent(new CustomEvent("vp-avisos")); } catch(e) {}
+  return ok;
+}
+async function finLeerDolares() {
+  const d = await gfLeer(FIN_DOLARES_PATH, FIN_LS_DOLARES, { items:[] });
+  return (d.items || []).slice().sort((a, b) => (a.fecha < b.fecha ? 1 : -1));
+}
+async function finGuardarDolares(items) {
+  const ok = await gfEscribir(FIN_DOLARES_PATH, FIN_LS_DOLARES, { items });
+  try { window.dispatchEvent(new CustomEvent("vp-avisos")); } catch(e) {}
+  return ok;
+}
+async function finLeerCrono() {
+  const c = await gfLeer(FIN_CRONO_PATH, FIN_LS_CRONO, { hechas:{} });
+  return c.hechas || {};
+}
+function finUsdTotal(meta, dolares) {
+  return (meta?.usdInicial || 0) + (dolares || []).reduce((a, d) => a + (d.usd || 0), 0);
+}
+// Dólares acumulados a fin de cada mes (con la compra registrada en ese mes)
+function finUsdHasta(meta, dolares, mid) {
+  return (meta?.usdInicial || 0) + (dolares || []).filter(d => (d.fecha || "").slice(0, 7) <= mid).reduce((a, d) => a + (d.usd || 0), 0);
 }
 function finMesesDesde(desde, hasta) {
   const out = []; let m = desde;
-  while (m <= hasta && out.length < 36) { out.push(m); m = gfMesSiguiente(m); }
+  while (m <= hasta && out.length < 48) { out.push(m); m = gfMesSiguiente(m); }
   return out;
 }
-// Aviso del mes en curso: compara el ahorro (pagando los fijos que faltan) con la meta
+// Aviso del mes en curso: compara el ahorro en pesos (pagando los fijos que faltan) con lo que hay que separar
 function finAvisoMeta(datos, meta) {
   if (!datos?.cargaIngresos || !meta?.metaMensual) return null;
   const falta = meta.metaMensual - datos.ahorroProyectado;
   return falta > 0 ? falta : null;
 }
+function finUsdFmt(n) { return `USD ${gfFmt(Math.round(n || 0))}`; }
+
+// Gráfico: dólares acumulados reales contra la curva del cronograma
+function FinGraficoCurva({ meta, dolares }) {
+  const hoy = vpMesId();
+  const meses = finMesesDesde(meta.mesInicio, meta.fechaObjetivo);
+  if (meses.length < 2) return null;
+  const W = 320, H = 150, P = 24;
+  const maxY = Math.max(meta.objetivoUSD, FIN_CRONOGRAMA[FIN_CRONOGRAMA.length - 1].usd, finUsdTotal(meta, dolares)) * 1.05;
+  const x = i => P + i * (W - P - 6) / (meses.length - 1);
+  const y = v => H - P - (v / maxY) * (H - P - 8);
+  const curva = meses.map((m, i) => `${x(i)},${y(finCurvaUSD(m))}`).join(" ");
+  const reales = meses.filter(m => m <= hoy).map((m, i) => `${x(i)},${y(finUsdHasta(meta, dolares, m))}`).join(" ");
+  const iHito = meses.indexOf(meta.fechaHito);
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width:"100%", height:"auto", display:"block" }}>
+      <line x1={P} y1={y(meta.objetivoUSD)} x2={W - 6} y2={y(meta.objetivoUSD)} stroke={G.border} strokeDasharray="3 3"/>
+      <text x={P} y={y(meta.objetivoUSD) - 3} fontSize="8" fill={G.textSec}>meta {finUsdFmt(meta.objetivoUSD)}</text>
+      <polyline points={curva} fill="none" stroke={G.gold} strokeWidth="1.5" strokeDasharray="4 3"/>
+      {reales && <polyline points={reales} fill="none" stroke="#7AB85A" strokeWidth="2.5"/>}
+      {iHito >= 0 && <circle cx={x(iHito)} cy={y(meta.hitoUSD)} r="3" fill={G.gold}/>}
+      <line x1={P} y1={H - P} x2={W - 6} y2={H - P} stroke={G.border}/>
+      {meses.map((m, i) => (i % 3 === 0 || i === meses.length - 1) && (
+        <text key={m} x={x(i)} y={H - P + 11} fontSize="8" fill={G.textSec} textAnchor="middle">
+          {MESES[Number(m.slice(5)) - 1].slice(0, 3)}{m.slice(5) === "01" || i === 0 ? ` ${m.slice(2, 4)}` : ""}
+        </text>
+      ))}
+    </svg>
+  );
+}
 
 function VpMetaDepto() {
   const [meta, setMeta] = useState(null);
+  const [dolares, setDolares] = useState(null);
+  const [hechas, setHechas] = useState({});
   const [form, setForm] = useState(null);
   const [editando, setEditando] = useState(false);
-  const [meses, setMeses] = useState(null);
   const [estado, setEstado] = useState("idle");
+  const [compra, setCompra] = useState({ usd:"", tc:"", fecha:grHoyISO(), nota:"" });
+  const [errCompra, setErrCompra] = useState("");
+  const [verTodo, setVerTodo] = useState(false);
+  const [borrar, setBorrar] = useState(null);
   const midHoy = vpMesId();
 
-  useEffect(() => { finLeerMeta().then(m => { setMeta(m); if (!m.configurada) setEditando(true); }); }, []);
   useEffect(() => {
-    if (!meta) return;
-    let vivo = true;
-    const mids = finMesesDesde(meta.mesInicio, midHoy);
-    Promise.all(mids.map(finCargarMes)).then(r => { if (vivo) setMeses(r); }).catch(() => { if (vivo) setMeses([]); });
-    return () => { vivo = false; };
-  }, [meta?.mesInicio]);
+    Promise.all([finLeerMeta(), finLeerDolares(), finLeerCrono()]).then(([m, d, c]) => {
+      setMeta(m); setDolares(d); setHechas(c);
+      setCompra(x => ({ ...x, tc: gfFmt(m.tipoCambio) }));
+    }).catch(() => { setMeta({ ...FIN_META_DEFAULT }); setDolares([]); });
+  }, []);
   useEffect(() => {
     if (meta && editando) setForm({
-      ahorroInicial: meta.ahorroInicial ? gfFmt(meta.ahorroInicial) : "",
-      metaMensual: gfFmt(meta.metaMensual), objetivoUSD: gfFmt(meta.objetivoUSD),
-      tipoCambio: gfFmt(meta.tipoCambio), mesInicio: meta.mesInicio,
+      objetivoUSD: gfFmt(meta.objetivoUSD), fechaObjetivo: meta.fechaObjetivo,
+      hitoUSD: gfFmt(meta.hitoUSD), fechaHito: meta.fechaHito,
+      usdInicial: meta.usdInicial ? gfFmt(meta.usdInicial) : "", tipoCambio: gfFmt(meta.tipoCambio),
+      metaMensual: gfFmt(meta.metaMensual), mesInicio: meta.mesInicio,
+      diaCobroSueldo: String(meta.diaCobroSueldo || ""), diaCobroAlquiler: String(meta.diaCobroAlquiler || ""),
     });
   }, [editando]);
 
-  async function guardar() {
+  const mesOk = v => /^\d{4}-\d{2}$/.test(v || "");
+  const diaOk = (v, def) => { const d = parseInt(v, 10); return d >= 1 && d <= 31 ? d : def; };
+
+  async function guardarMeta(nuevaParcial) {
     setEstado("saving");
-    const nueva = {
-      ahorroInicial: gfMonto(form.ahorroInicial), metaMensual: gfMonto(form.metaMensual),
-      objetivoUSD: gfMonto(form.objetivoUSD), tipoCambio: gfMonto(form.tipoCambio) || FIN_META_DEFAULT.tipoCambio,
-      mesInicio: /^\d{4}-\d{2}$/.test(form.mesInicio) ? form.mesInicio : midHoy,
-    };
-    const ok = await gfEscribir(FIN_META_PATH, FIN_LS_META, nueva);
+    const nueva = { ...meta, ...nuevaParcial };
+    const ok = await finGuardarMeta(nueva);
     setEstado(ok ? "idle" : "error");
-    if (ok) { setMeta({ ...nueva, configurada:true }); setEditando(false); }
+    if (ok) { setMeta({ ...nueva, configurada:true, vieja:false }); setEditando(false); }
+  }
+  function guardarForm() {
+    guardarMeta({
+      objetivoUSD: gfMonto(form.objetivoUSD) || FIN_META_DEFAULT.objetivoUSD,
+      fechaObjetivo: mesOk(form.fechaObjetivo) ? form.fechaObjetivo : FIN_META_DEFAULT.fechaObjetivo,
+      hitoUSD: gfMonto(form.hitoUSD), fechaHito: mesOk(form.fechaHito) ? form.fechaHito : FIN_META_DEFAULT.fechaHito,
+      usdInicial: gfMonto(form.usdInicial), tipoCambio: gfMonto(form.tipoCambio) || FIN_META_DEFAULT.tipoCambio,
+      metaMensual: gfMonto(form.metaMensual), mesInicio: mesOk(form.mesInicio) ? form.mesInicio : FIN_META_DEFAULT.mesInicio,
+      diaCobroSueldo: diaOk(form.diaCobroSueldo, 1), diaCobroAlquiler: diaOk(form.diaCobroAlquiler, 10),
+    });
+  }
+  async function registrarCompra() {
+    const usd = gfMonto(compra.usd), tc = gfMonto(compra.tc);
+    if (!usd) { setErrCompra("Poné cuántos dólares compraste"); return; }
+    if (!tc) { setErrCompra("Poné el tipo de cambio"); return; }
+    if (!compra.fecha || compra.fecha > grHoyISO()) { setErrCompra("La fecha no puede ser futura"); return; }
+    setErrCompra("");
+    const item = { id:`usd_${Date.now()}`, fecha:compra.fecha, usd, tc, ars:Math.round(usd * tc), nota:compra.nota.trim() };
+    const lista = [item, ...(dolares || [])].sort((a, b) => (a.fecha < b.fecha ? 1 : -1));
+    setDolares(lista);
+    const ok = await finGuardarDolares(lista);
+    if (!ok) setErrCompra("Quedó guardado solo en este celu. Revisá la conexión");
+    setCompra({ usd:"", tc:gfFmt(tc), fecha:grHoyISO(), nota:"" });
+    if (tc !== meta.tipoCambio) { const m = { ...meta, tipoCambio:tc }; setMeta(m); if (meta.configurada) finGuardarMeta(m); }
+  }
+  async function borrarCompra(id) {
+    const lista = (dolares || []).filter(d => d.id !== id);
+    setDolares(lista); setBorrar(null);
+    await finGuardarDolares(lista);
+  }
+  async function toggleTarea(id) {
+    const n = { ...hechas, [id]: !hechas[id] };
+    if (!n[id]) delete n[id];
+    setHechas(n);
+    await gfEscribir(FIN_CRONO_PATH, FIN_LS_CRONO, { hechas:n });
+    try { window.dispatchEvent(new CustomEvent("vp-avisos")); } catch(e) {}
   }
 
-  if (!meta) return <div style={{ fontSize:12, color:G.textSec, textAlign:"center", padding:20 }}>Cargando…</div>;
+  if (!meta || dolares === null) return <div style={{ fontSize:12, color:G.textSec, textAlign:"center", padding:20 }}>Cargando…</div>;
 
-  const conDatos = (meses || []).filter(m => m.cargaIngresos);
-  const ahorrado = meta.ahorroInicial + conDatos.reduce((a, m) => a + m.ahorro, 0);
-  const objetivoARS = meta.objetivoUSD * meta.tipoCambio;
-  const pct = objetivoARS > 0 ? Math.max(0, Math.min(100, ahorrado / objetivoARS * 100)) : 0;
-  const ahorradoUSD = meta.tipoCambio ? ahorrado / meta.tipoCambio : 0;
-  const mesActual = (meses || []).find(m => m.mid === midHoy);
-  const falta = finAvisoMeta(mesActual, meta);
-  const restanteARS = Math.max(0, objetivoARS - ahorrado);
-  const mesesRestantes = meta.metaMensual > 0 ? Math.ceil(restanteARS / meta.metaMensual) : null;
-  const maxBar = Math.max(meta.metaMensual, ...(meses || []).map(m => Math.abs(m.ahorro)), 1);
+  const total = finUsdTotal(meta, dolares);
+  const pct = meta.objetivoUSD > 0 ? Math.max(0, Math.min(100, total / meta.objetivoUSD * 100)) : 0;
+  const esperado = finCurvaUSD(midHoy);
+  const dif = total - esperado;
+  const falta = Math.max(0, meta.objetivoUSD - total);
+  const usdMes = (dolares || []).filter(d => (d.fecha || "").slice(0, 7) === midHoy).reduce((a, d) => a + d.usd, 0);
+  const pendientesCrono = FIN_CRONOGRAMA.filter(c => c.mid <= midHoy)
+    .flatMap(c => c.tareas.map(t => ({ ...t, mid:c.mid }))).filter(t => !hechas[t.id]);
+  const proximo = FIN_CRONOGRAMA.find(c => c.mid > midHoy && c.tareas.length);
 
   const campo = (k, label, ph, tipo) => (
     <div style={{ marginBottom:10 }}>
@@ -9366,98 +9551,397 @@ function VpMetaDepto() {
         style={{ ...S.inp(false), width:"100%", boxSizing:"border-box", fontSize:15, colorScheme:"dark" }}/>
     </div>
   );
+  const linkBtn = { background:"none", border:"none", color:G.textSec, fontSize:11, textDecoration:"underline", cursor:"pointer" };
+
+  if (editando && form) return (
+    <div style={{ ...S.card, padding:"14px" }}>
+      <div style={{ fontSize:9, color:G.gold, letterSpacing:2, marginBottom:10 }}>CONFIGURAR META</div>
+      {campo("objetivoUSD", "Meta en dólares (anticipo + gastos)", "17.000")}
+      {campo("fechaObjetivo", "Para cuándo", "2028-06", "month")}
+      {campo("hitoUSD", "Hito intermedio (USD)", "12.400")}
+      {campo("fechaHito", "Fecha del hito", "2027-12", "month")}
+      {campo("usdInicial", "Dólares que ya tenías para el depto", "0")}
+      {campo("tipoCambio", "Tipo de cambio de referencia ($ por USD)", "1.650")}
+      {campo("metaMensual", "Ahorro a separar por mes ($)", "1.500.000")}
+      {campo("mesInicio", "Mes de inicio del plan", "2027-01", "month")}
+      {campo("diaCobroSueldo", "Día de cobro del sueldo", "1")}
+      {campo("diaCobroAlquiler", "Día de cobro del alquiler de Ituzaingó", "10")}
+      <div style={{ display:"flex", gap:8 }}>
+        <button onClick={() => setEditando(false)} style={{ ...S.btn(false, false), flex:1 }}>Cancelar</button>
+        <button onClick={guardarForm} disabled={estado === "saving"} style={{ ...S.btn(true, false), flex:2, padding:"12px" }}>
+          {estado === "saving" ? "Guardando…" : estado === "error" ? "Error, reintentar" : "Guardar meta"}
+        </button>
+      </div>
+      <div style={{ fontSize:10, color:G.textSec, marginTop:10, lineHeight:1.5 }}>
+        El fondo de emergencia ($4.000.000) no va acá. Los días de cobro se usan para los avisos.
+      </div>
+    </div>
+  );
 
   return (
     <>
-      {editando && form ? (
-        <div style={{ ...S.card, padding:"14px" }}>
-          <div style={{ fontSize:9, color:G.gold, letterSpacing:2, marginBottom:10 }}>CONFIGURAR META</div>
-          {campo("objetivoUSD", "Anticipo objetivo (USD)", "11.000")}
-          {campo("tipoCambio", "Tipo de cambio ($ por USD)", "1.650")}
-          {campo("metaMensual", "Meta de ahorro por mes ($)", "1.300.000")}
-          {campo("ahorroInicial", "Ya ahorrado para el anticipo ($)", "0")}
-          {campo("mesInicio", "Mes de inicio", "2026-12", "month")}
-          <div style={{ display:"flex", gap:8 }}>
-            {meta.configurada && <button onClick={() => setEditando(false)} style={{ ...S.btn(false, false), flex:1 }}>Cancelar</button>}
-            <button onClick={guardar} disabled={estado === "saving"} style={{ ...S.btn(true, false), flex:2, padding:"12px" }}>
-              {estado === "saving" ? "Guardando…" : estado === "error" ? "Error, reintentar" : "Guardar meta"}
-            </button>
+      {!meta.configurada && (
+        <div style={{ ...S.card, background:G.goldDim, border:`1px solid ${G.gold}`, padding:"12px" }}>
+          <div style={{ fontSize:12, color:G.gold, fontWeight:600 }}>
+            {meta.vieja ? "Tu plan cambió" : "Plan del depto"}: USD 17.000 a junio 2028, conservando Ituzaingó
           </div>
-          <div style={{ fontSize:10, color:G.textSec, marginTop:10, lineHeight:1.5 }}>
-            Valores sugeridos del plan de 12 meses. El fondo de emergencia ($4.000.000) no va acá: poné solo lo que ya separaste para el anticipo.
+          <div style={{ fontSize:11, color:G.textSec, margin:"4px 0 10px" }}>
+            Hito de USD 12.400 a diciembre 2027 y $1.500.000 por mes. Revisá tus días de cobro.
+          </div>
+          <div style={{ display:"flex", gap:8 }}>
+            <button onClick={() => setEditando(true)} style={{ ...S.btn(false, false), flex:1 }}>Ajustar</button>
+            <button onClick={() => guardarMeta({})} style={{ ...S.btn(true, false), flex:2 }}>Usar el plan</button>
           </div>
         </div>
-      ) : (
-        <>
-          {falta && (
-            <div style={{ ...S.card, background:G.errBg, border:"1px solid #8A3A2A", padding:"12px" }}>
-              <div style={{ fontSize:12, color:"#E0A080", fontWeight:600 }}>⚠️ Este mes venís ${gfFmt(falta)} debajo de la meta</div>
-              <div style={{ fontSize:11, color:G.textSec, marginTop:4 }}>
-                Contando los fijos que faltan pagar. Cada gasto nuevo agranda la diferencia.
-              </div>
-            </div>
-          )}
-          <div style={{ ...S.card, padding:"14px" }}>
-            <div style={{ display:"flex", justifyContent:"space-between", alignItems:"baseline", marginBottom:8 }}>
-              <div style={{ fontSize:9, color:G.gold, letterSpacing:2 }}>PROGRESO AL ANTICIPO</div>
-              <button onClick={() => setEditando(true)}
-                style={{ background:"none", border:"none", color:G.textSec, fontSize:11, textDecoration:"underline", cursor:"pointer" }}>Editar</button>
-            </div>
-            <div style={{ fontSize:26, fontWeight:700, color:G.text }}>{Math.round(pct)}%</div>
-            <div style={{ height:10, background:G.surf2, borderRadius:5, overflow:"hidden", margin:"8px 0 10px" }}>
-              <div style={{ width:`${pct}%`, height:"100%", background:G.gold, transition:"width .4s" }}/>
-            </div>
-            <FinFila label="Ahorrado" valor={ahorrado} color={G.gold}/>
-            <div style={{ display:"flex", justifyContent:"space-between", padding:"6px 0", borderBottom:`1px solid ${G.border}`, fontSize:13 }}>
-              <span style={{ color:G.textSec }}>En dólares</span>
-              <span style={{ color:G.text }}>USD {gfFmt(Math.round(ahorradoUSD))} de {gfFmt(meta.objetivoUSD)}</span>
-            </div>
-            <FinFila label="Falta" valor={restanteARS}/>
-            <div style={{ fontSize:11, color:G.textSec, marginTop:8 }}>
-              Dólar a ${gfFmt(meta.tipoCambio)}.{mesesRestantes != null && restanteARS > 0 ? ` Al ritmo de la meta te faltan ${mesesRestantes} ${mesesRestantes === 1 ? "mes" : "meses"}.` : ""}
-            </div>
-          </div>
-
-          <div style={{ ...S.card, padding:"14px" }}>
-            <div style={{ fontSize:9, color:G.gold, letterSpacing:2, marginBottom:4 }}>AHORRO MES A MES</div>
-            <div style={{ fontSize:10, color:G.textSec, marginBottom:10 }}>La línea marca la meta de ${gfFmt(meta.metaMensual)}</div>
-            {meses === null ? (
-              <div style={{ fontSize:12, color:G.textSec }}>Cargando…</div>
-            ) : (
-              <div style={{ display:"flex", alignItems:"flex-end", gap:6, height:130, position:"relative",
-                borderBottom:`1px solid ${G.border}`, paddingTop:8 }}>
-                <div style={{ position:"absolute", left:0, right:0, bottom:`${meta.metaMensual / maxBar * 110}px`,
-                  borderTop:`1px dashed ${G.gold}88` }}/>
-                {meses.map(m => {
-                  const v = m.cargaIngresos ? m.ahorro : 0;
-                  const h = Math.max(2, Math.abs(v) / maxBar * 110);
-                  const ok = v >= meta.metaMensual;
-                  return (
-                    <div key={m.mid} style={{ flex:1, display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"flex-end", height:"100%" }}>
-                      <div title={`$${gfFmt(v)}`} style={{ width:"100%", maxWidth:28, height:h, borderRadius:"3px 3px 0 0",
-                        background: !m.cargaIngresos ? G.surf2 : v < 0 ? "#C9724C" : ok ? "#7AB85A" : G.gold }}/>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-            {meses && (
-              <div style={{ display:"flex", gap:6, marginTop:4 }}>
-                {meses.map(m => (
-                  <div key={m.mid} style={{ flex:1, textAlign:"center", fontSize:9, color:G.textSec }}>
-                    {MESES[Number(m.mid.slice(5)) - 1].slice(0, 3)}
-                  </div>
-                ))}
-              </div>
-            )}
-            <div style={{ fontSize:10, color:G.textSec, marginTop:10 }}>
-              Verde: llegó a la meta · Dorado: ahorró menos · Rojo: gastó más de lo que entró · Gris: sin ingresos cargados
-            </div>
-          </div>
-        </>
       )}
+
+      <div style={{ ...S.card, padding:"14px" }}>
+        <div style={{ display:"flex", justifyContent:"space-between", alignItems:"baseline", marginBottom:8 }}>
+          <div style={{ fontSize:9, color:G.gold, letterSpacing:2 }}>DÓLARES PARA EL DEPTO</div>
+          <button onClick={() => setEditando(true)} style={linkBtn}>Editar meta</button>
+        </div>
+        <div style={{ display:"flex", alignItems:"baseline", gap:8 }}>
+          <div style={{ fontSize:26, fontWeight:700, color:G.text }}>{finUsdFmt(total)}</div>
+          <div style={{ fontSize:12, color:G.textSec }}>de {gfFmt(meta.objetivoUSD)} · {Math.round(pct)}%</div>
+        </div>
+        <div style={{ height:10, background:G.surf2, borderRadius:5, overflow:"hidden", margin:"8px 0 10px" }}>
+          <div style={{ width:`${pct}%`, height:"100%", background:G.gold, transition:"width .4s" }}/>
+        </div>
+        {esperado > 0 && (
+          <div style={{ fontSize:12, color: dif >= 0 ? "#7AB85A" : "#C9724C", fontWeight:600, marginBottom:6 }}>
+            {dif >= 0 ? `✓ Vas ${finUsdFmt(dif)} adelante del cronograma` : `⚠️ Vas ${finUsdFmt(-dif)} atrás del cronograma`}
+            <span style={{ color:G.textSec, fontWeight:400 }}> (esperado a fin de mes: {finUsdFmt(esperado)})</span>
+          </div>
+        )}
+        <div style={{ fontSize:11, color:G.textSec, lineHeight:1.6 }}>
+          Este mes compraste {finUsdFmt(usdMes)}. Faltan {finUsdFmt(falta)} para {gfMesLabel(meta.fechaObjetivo)}.
+          {meta.hitoUSD > 0 && <> Hito: {finUsdFmt(meta.hitoUSD)} en {gfMesLabel(meta.fechaHito)}{total >= meta.hitoUSD ? " ✓" : ""}.</>}
+        </div>
+      </div>
+
+      {/* Registrar compra de dólares */}
+      <div style={{ ...S.card, padding:"14px" }}>
+        <div style={{ fontSize:9, color:G.gold, letterSpacing:2, marginBottom:10 }}>REGISTRAR COMPRA DE DÓLARES</div>
+        <div style={{ display:"flex", gap:6, marginBottom:8 }}>
+          <div style={{ flex:1 }}>
+            <div style={{ fontSize:10, color:G.textSec, marginBottom:4 }}>Dólares</div>
+            <input value={compra.usd} inputMode="decimal" placeholder="900" onChange={e => setCompra(c => ({ ...c, usd:e.target.value }))}
+              style={{ ...S.inp(false), width:"100%", boxSizing:"border-box", fontSize:16 }}/>
+          </div>
+          <div style={{ flex:1 }}>
+            <div style={{ fontSize:10, color:G.textSec, marginBottom:4 }}>Tipo de cambio</div>
+            <input value={compra.tc} inputMode="decimal" placeholder="1.650" onChange={e => setCompra(c => ({ ...c, tc:e.target.value }))}
+              style={{ ...S.inp(false), width:"100%", boxSizing:"border-box", fontSize:16 }}/>
+          </div>
+        </div>
+        <div style={{ display:"flex", gap:6, marginBottom:8 }}>
+          <input value={compra.nota} placeholder="Nota (MEP, oficial…)" onChange={e => setCompra(c => ({ ...c, nota:e.target.value }))}
+            style={{ ...S.inp(false), flex:2, fontSize:14 }}/>
+          <input type="date" value={compra.fecha} max={grHoyISO()} onChange={e => setCompra(c => ({ ...c, fecha:e.target.value }))}
+            style={{ ...S.inp(false), flex:1, fontSize:13, colorScheme:"dark" }}/>
+        </div>
+        {gfMonto(compra.usd) > 0 && gfMonto(compra.tc) > 0 && (
+          <div style={{ fontSize:11, color:G.textSec, marginBottom:8 }}>= ${gfFmt(Math.round(gfMonto(compra.usd) * gfMonto(compra.tc)))} en pesos</div>
+        )}
+        <button onClick={registrarCompra} style={{ ...S.btn(true, false), width:"100%", padding:"12px" }}>Guardar compra</button>
+        {errCompra && <div style={{ fontSize:12, color:"#C9724C", marginTop:8, textAlign:"center" }}>{errCompra}</div>}
+        {dolares.length > 0 && (
+          <div style={{ marginTop:12 }}>
+            {(verTodo ? dolares : dolares.slice(0, 4)).map(d => (
+              <div key={d.id} style={{ display:"flex", alignItems:"center", gap:8, fontSize:12, padding:"6px 0", borderTop:`1px solid ${G.border}` }}>
+                <span style={{ color:G.textSec, width:44 }}>{d.fecha.slice(8)}/{d.fecha.slice(5, 7)}</span>
+                <span style={{ flex:1, color:G.text }}>{finUsdFmt(d.usd)} <span style={{ color:G.textSec }}>a ${gfFmt(d.tc)}{d.nota ? ` · ${d.nota}` : ""}</span></span>
+                {borrar === d.id
+                  ? <button onClick={() => borrarCompra(d.id)} style={{ ...linkBtn, color:"#C9724C" }}>¿Borrar?</button>
+                  : <button onClick={() => setBorrar(d.id)} aria-label="Borrar compra" style={{ ...linkBtn, textDecoration:"none" }}>🗑</button>}
+              </div>
+            ))}
+            {dolares.length > 4 && (
+              <button onClick={() => setVerTodo(v => !v)} style={linkBtn}>{verTodo ? "Ver menos" : `Ver las ${dolares.length} compras`}</button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Curva */}
+      <div style={{ ...S.card, padding:"14px" }}>
+        <div style={{ fontSize:9, color:G.gold, letterSpacing:2, marginBottom:4 }}>TU AHORRO CONTRA EL CRONOGRAMA</div>
+        <div style={{ fontSize:10, color:G.textSec, marginBottom:8 }}>
+          <span style={{ color:"#7AB85A" }}>━</span> real · <span style={{ color:G.gold }}>╌</span> cronograma · <span style={{ color:G.gold }}>●</span> hito
+        </div>
+        <FinGraficoCurva meta={meta} dolares={dolares}/>
+      </div>
+
+      {/* Cronograma */}
+      <div style={{ ...S.card, padding:"14px" }}>
+        <div style={{ fontSize:9, color:G.gold, letterSpacing:2, marginBottom:10 }}>TAREAS DEL PLAN</div>
+        {pendientesCrono.length === 0 ? (
+          <div style={{ fontSize:12, color:"#7AB85A", marginBottom:8 }}>✓ Estás al día con las tareas del plan.</div>
+        ) : pendientesCrono.map(t => (
+          <div key={t.id} onClick={() => toggleTarea(t.id)} style={{ display:"flex", gap:10, alignItems:"flex-start", padding:"6px 0", cursor:"pointer" }}>
+            <div style={{ width:18, height:18, borderRadius:3, border:`1.5px solid ${t.mid < midHoy ? "#C9724C" : G.textSec}`, flexShrink:0, marginTop:1 }}/>
+            <div style={{ fontSize:12, color:G.text }}>
+              {t.txt}
+              <div style={{ fontSize:10, color: t.mid < midHoy ? "#C9724C" : G.textSec }}>{gfMesLabel(t.mid)}{t.mid < midHoy ? " · atrasada" : ""}</div>
+            </div>
+          </div>
+        ))}
+        {proximo && (
+          <div style={{ fontSize:11, color:G.textSec, marginTop:6 }}>
+            Próximo, {gfMesLabel(proximo.mid)}: {proximo.tareas.map(t => t.txt).join(" · ")}
+          </div>
+        )}
+        <details style={{ marginTop:10 }}>
+          <summary style={{ fontSize:11, color:G.textSec, cursor:"pointer" }}>Ver el cronograma completo</summary>
+          {FIN_CRONOGRAMA.map(c => (
+            <div key={c.mid} style={{ padding:"8px 0", borderTop:`1px solid ${G.border}` }}>
+              <div style={{ display:"flex", justifyContent:"space-between", fontSize:12 }}>
+                <span style={{ color: c.mid === midHoy ? G.gold : G.text, fontWeight:600 }}>{gfMesLabel(c.mid)}</span>
+                <span style={{ color:G.textSec }}>{finUsdFmt(c.usd)}</span>
+              </div>
+              {c.tareas.map(t => (
+                <div key={t.id} onClick={() => toggleTarea(t.id)} style={{ fontSize:11, color: hechas[t.id] ? G.textSec : G.text, cursor:"pointer", marginTop:3,
+                  textDecoration: hechas[t.id] ? "line-through" : "none" }}>
+                  {hechas[t.id] ? "☑" : "☐"} {t.txt}
+                </div>
+              ))}
+            </div>
+          ))}
+        </details>
+      </div>
     </>
   );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// AVISOS — fechas importantes, datos sin cargar y progreso del plan.
+// Se calculan en el celu con los datos de la app: panel en el inicio y, si se
+// activan, notificaciones del sistema (una vez por aviso por día).
+// ═══════════════════════════════════════════════════════════════════════════
+const AV_LS_OK = "vp_avisos_ok";        // { fecha, ids:{} } avisos marcados como vistos hoy
+const AV_LS_NOTIF = "vp_avisos_notif";  // { fecha, ids:{} } avisos ya notificados hoy
+const AV_LS_HITOS = "vp_hitos_vistos";  // hitos de progreso ya festejados
+function avLsDia(k) { const v = gfLsGet(k); return v && v.fecha === grHoyISO() ? v : { fecha:grHoyISO(), ids:{} }; }
+function avDiasEn(mid) { const [a, m] = mid.split("-").map(Number); return new Date(a, m, 0).getDate(); }
+
+// Último gasto cargado (busca en esta semana y la anterior)
+async function avUltimoGasto() {
+  if (!firebaseOk) return null;
+  const sids = [vpSemanaId(), vpSemanaId(Date.now() - 7 * 864e5), vpSemanaId(Date.now() - 14 * 864e5)];
+  const snaps = await Promise.all(sids.map(sid => getDoc(doc(db, vpComprasSemanaPath(sid))).catch(() => null)));
+  let ult = 0;
+  snaps.forEach(sn => {
+    if (!sn || !sn.exists()) return;
+    Object.values(sn.data().dias || {}).forEach(d => (d.items || []).forEach(it => { if (it.ts > ult) ult = it.ts; }));
+  });
+  return ult || null;
+}
+
+async function vpCalcularAvisos(ahora) {
+  const hoy = ahora || new Date();
+  const dia = hoy.getDate(), mid = vpMesId(hoy.getTime()), mes = MESES[hoy.getMonth()];
+  const ultimoDia = avDiasEn(mid);
+  const seguro = p => p.catch(() => null);
+  const [meta, dolares, hechas, fin, topesR, gasto, ultGasto, plantilla, mesF] = await Promise.all([
+    seguro(finLeerMeta()), seguro(finLeerDolares()), seguro(finLeerCrono()), seguro(finCargarMes(mid)),
+    seguro(finLeerTopes()), seguro(finGastoPorSector(mid)), seguro(avUltimoGasto()),
+    seguro(gfLeer(GF_PLANTILLA_PATH, GF_LS_PLANTILLA, { items:[] })), seguro(gfLeer(gfMesPath(mid), gfLsMes(mid), { items:{} })),
+  ]);
+  const av = [];
+  const add = (id, nivel, icono, titulo, detalle, accion) => av.push({ id, nivel, icono, titulo, detalle, accion });
+  const m = meta || FIN_META_DEFAULT;
+
+  // Cobros
+  const dS = m.diaCobroSueldo || 1, dA = m.diaCobroAlquiler || 10;
+  if (dia === dS) add(`cobro_sueldo_${mid}`, "alta", "💵", "Hoy cobrás el sueldo",
+    `Cargá el ingreso, separá $${gfFmt(m.metaMensual)} y comprá los dólares.`, "ingresos");
+  if (dia === dA) add(`cobro_alq_${mid}`, "alta", "🏡", "Hoy cobrás el alquiler de Ituzaingó",
+    "El ingreso extra va entero al ahorro.", "ingresos");
+  if (fin && !fin.cargaIngresos && dia >= dS + 2) add(`ingresos_${mid}`, "media", "📝", `Faltan los ingresos de ${mes}`,
+    "Sin ingresos no se puede calcular el ahorro del mes.", "ingresos");
+  const usdMes = (dolares || []).filter(d => (d.fecha || "").slice(0, 7) === mid).reduce((a, d) => a + d.usd, 0);
+  if (mid >= m.mesInicio && !usdMes && dia >= dS + 3) add(`usd_${mid}`, "media", "💲", `Todavía no compraste dólares en ${mes}`,
+    "Pagate primero: el día de cobro, dólares y después vivís con lo que queda.", "meta");
+
+  // Aguinaldo (30/6 y 18/12): desde 3 días antes hasta 5 después
+  for (const [mm, dd] of [[5, 30], [11, 18]]) {
+    const f = new Date(hoy.getFullYear(), mm, dd), diff = Math.round((f - new Date(hoy.getFullYear(), hoy.getMonth(), dia)) / 864e5);
+    if (diff <= 3 && diff >= -5) add(`aguinaldo_${hoy.getFullYear()}_${mm}`, diff >= 0 ? "alta" : "media", "🎁",
+      diff > 0 ? `El aguinaldo llega en ${diff} ${diff === 1 ? "día" : "días"}` : diff === 0 ? "Hoy se cobra el aguinaldo" : "¿Ya cobraste el aguinaldo?",
+      "Va entero a dólares para el depto. Cargalo en ingresos.", "ingresos");
+  }
+
+  // Gastos fijos: vencimientos
+  if (plantilla && mesF) {
+    const al = gfAlerta(gfResumen({ items:plantilla.items || [] }, { items:mesF.items || {} }), hoy);
+    if (al) add(`fijos_${grHoyISO()}`, al.nivel === "atrasada" ? "alta" : "media", "🏠", al.titulo.replace(/^[^\wÁ-ú]+/, ""), al.detalle, "fijos");
+  }
+
+  // Días sin cargar gastos
+  if (ultGasto) {
+    const dias = Math.floor((hoy.getTime() - ultGasto) / 864e5);
+    if (dias >= 2) add(`sin_gastos_${grHoyISO()}`, dias >= 4 ? "alta" : "media", "⏳", `Hace ${dias} días que no cargás gastos`,
+      "Un gasto aproximado sirve más que uno olvidado.", "gasto");
+  } else if (firebaseOk && ultGasto === null && fin) {
+    add(`sin_gastos_${grHoyISO()}`, "media", "⏳", "No cargaste gastos en las últimas semanas", "Usá el botón + Gasto en el momento.", "gasto");
+  }
+
+  // Topes por rubro
+  if (topesR && gasto) {
+    finResumenGrupos(gasto, topesR.topes).forEach(g => {
+      if (!g.tope) return;
+      if (g.ratio > 1) add(`tope_${g.id}_${mid}_100`, "alta", "🔴", `${g.label}: pasaste el tope`,
+        `$${gfFmt(g.gastado)} de $${gfFmt(g.tope)}. Bajale el tope del mes que viene o frená el rubro.`, "finanzas");
+      else if (g.ratio >= .8) add(`tope_${g.id}_${mid}_80`, "media", "🟡", `${g.label}: llegaste al ${Math.round(g.ratio * 100)}% del tope`,
+        `Te quedan $${gfFmt(g.tope - g.gastado)} hasta fin de mes.`, "finanzas");
+      else if (dia <= 7 && g.ratio > .25) add(`tope_${g.id}_${mid}_sem1`, "media", "🐢", `${g.label}: ya va ${Math.round(g.ratio * 100)}% en la primera semana`,
+        "El plan dice frenar este rubro hasta el domingo.", "finanzas");
+    });
+  }
+
+  // Progreso del plan
+  if (meta && dolares) {
+    const total = finUsdTotal(m, dolares), esperado = finCurvaUSD(mid);
+    if (esperado > 0 && dia >= 20 && total < esperado - 200) add(`atras_${mid}`, "media", "📉", `Vas ${finUsdFmt(esperado - total)} atrás del cronograma`,
+      `Esperado a fin de ${mes}: ${finUsdFmt(esperado)}. Tenés ${finUsdFmt(total)}.`, "meta");
+    const vistos = gfLsGet(AV_LS_HITOS) || {};
+    const hitos = [[.25, "25%"], [.5, "la mitad"], [.75, "75%"], [1, "la meta"]];
+    for (const [r, txt] of hitos) {
+      const k = `p${r}`;
+      if (total >= m.objetivoUSD * r && !vistos[k]) { add(`hito_${k}`, "info", "🎉", `¡Llegaste a ${txt} de la meta del depto!`, `${finUsdFmt(total)} de ${finUsdFmt(m.objetivoUSD)}.`, "meta"); break; }
+    }
+    if (m.hitoUSD && total >= m.hitoUSD && !vistos.hito) add("hito_hito", "info", "🏁", `¡Hito cumplido: ${finUsdFmt(m.hitoUSD)}!`, "Ya tenés el ahorro previsto para diciembre 2027.", "meta");
+  }
+  if (meta && !meta.configurada) add("meta_plan", "media", "🏠", "Actualizá la Meta Depto al plan nuevo", "USD 17.000 a junio 2028, con los días de cobro.", "meta");
+
+  // Tareas del cronograma
+  if (hechas) {
+    const pend = FIN_CRONOGRAMA.filter(c => c.mid <= mid).flatMap(c => c.tareas.map(t => ({ ...t, mid:c.mid }))).filter(t => !hechas[t.id]);
+    if (pend.length) add(`crono_${mid}`, pend.some(t => t.mid < mid) ? "alta" : "media", "📋",
+      `${pend.length} ${pend.length === 1 ? "tarea pendiente" : "tareas pendientes"} del plan`, pend.slice(0, 2).map(t => t.txt).join(" · "), "meta");
+  }
+
+  // Rutinas
+  if (hoy.getDay() === 0) add(`domingo_${grHoyISO()}`, "info", "🗓️", "Revisión del domingo",
+    "10 minutos: mirá cada rubro contra su tope.", "finanzas");
+  if (dia >= ultimoDia - 1) add(`cierre_${mid}`, "media", "📊", `Cierre de ${mes}`,
+    "Compará tu ahorro con el cronograma. Si quedaste abajo, bajale el tope al rubro que se pasó.", "meta");
+  if (["03", "06", "09", "12"].includes(mid.slice(5)) && dia <= 7 && mid >= m.mesInicio) add(`trimestral_${mid}`, "info", "🔎",
+    "Revisión trimestral", "Mirá precios de dptos y la tasa de Nación; ajustá la meta si cambiaron.", "meta");
+
+  const orden = { alta:0, media:1, info:2 };
+  return av.sort((a, b) => orden[a.nivel] - orden[b.nivel]);
+}
+
+function useAvisos() {
+  const [avisos, setAvisos] = useState(null);
+  const [v, setV] = useState(0);
+  useEffect(() => {
+    const re = () => setV(x => x + 1);
+    const vis = () => { if (document.visibilityState === "visible") re(); };
+    ["vp-gasto", "fin-ingresos", "vp-avisos"].forEach(e => window.addEventListener(e, re));
+    document.addEventListener("visibilitychange", vis);
+    const t = setInterval(re, 30 * 60 * 1000);
+    return () => {
+      ["vp-gasto", "fin-ingresos", "vp-avisos"].forEach(e => window.removeEventListener(e, re));
+      document.removeEventListener("visibilitychange", vis); clearInterval(t);
+    };
+  }, []);
+  useEffect(() => {
+    let vivo = true;
+    vpCalcularAvisos().then(a => { if (vivo) setAvisos(a); }).catch(() => { if (vivo) setAvisos([]); });
+    return () => { vivo = false; };
+  }, [v]);
+  return avisos;
+}
+
+// Service worker + notificaciones del sistema
+function avSoportaNotif() { return typeof window !== "undefined" && "Notification" in window && "serviceWorker" in navigator; }
+async function avRegistrarSW() {
+  if (!avSoportaNotif()) return null;
+  try { return await navigator.serviceWorker.register("/sw.js"); } catch(e) { return null; }
+}
+async function avNotificar(avisos) {
+  if (!avSoportaNotif() || Notification.permission !== "granted") return;
+  const reg = await navigator.serviceWorker.ready.catch(() => null);
+  if (!reg) return;
+  const ok = avLsDia(AV_LS_OK), ya = avLsDia(AV_LS_NOTIF);
+  for (const a of avisos) {
+    if (a.nivel === "info" && !a.id.startsWith("hito_")) continue;
+    if (ok.ids[a.id] || ya.ids[a.id]) continue;
+    try {
+      await reg.showNotification(`${a.icono} ${a.titulo}`, { body:a.detalle, tag:a.id, icon:"/icon-192.png", badge:"/icon-192.png", data:{ accion:a.accion } });
+      ya.ids[a.id] = 1;
+    } catch(e) {}
+  }
+  gfLsSet(AV_LS_NOTIF, ya);
+}
+
+// Panel de avisos del inicio
+function VpAvisosPanel({ onAccion }) {
+  const avisos = useAvisos();
+  const [ok, setOk] = useState(() => avLsDia(AV_LS_OK));
+  const [abierto, setAbierto] = useState(false);
+  const [permiso, setPermiso] = useState(() => avSoportaNotif() ? Notification.permission : "no");
+
+  async function activar() {
+    await avRegistrarSW();
+    try { const p = await Notification.requestPermission(); setPermiso(p); } catch(e) {}
+    try { window.dispatchEvent(new CustomEvent("vp-avisos")); } catch(e) {}
+  }
+  function marcar(a) {
+    const n = { ...ok, ids:{ ...ok.ids, [a.id]:1 } };
+    setOk(n); gfLsSet(AV_LS_OK, n);
+    if (a.id.startsWith("hito_")) { const h = gfLsGet(AV_LS_HITOS) || {}; h[a.id.slice(5)] = 1; gfLsSet(AV_LS_HITOS, h); }
+  }
+
+  if (!avisos) return null;
+  const activos = avisos.filter(a => !ok.ids[a.id]);
+  const lista = abierto ? activos : activos.slice(0, 3);
+  const colorNivel = n => n === "alta" ? "#C9724C" : n === "media" ? G.gold : G.textSec;
+
+  return (
+    <div data-testid="avisos" style={{ border:`1px solid ${activos.some(a => a.nivel === "alta") ? "#8A3A2A" : G.border}`, borderRadius:4,
+      background:G.surf, padding:"10px 12px", marginBottom:14 }}>
+      <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom: activos.length ? 6 : 0 }}>
+        <div style={{ fontSize:11, fontWeight:700, letterSpacing:1, fontFamily:"'Courier New',monospace", color:G.textSec }}>
+          🔔 AVISOS {activos.length ? `· ${activos.length}` : ""}
+        </div>
+        {permiso === "default" && (
+          <button onClick={activar} style={{ fontSize:10, background:G.goldDim, color:G.gold, border:`1px solid ${G.goldMid}`, borderRadius:3, padding:"4px 8px", cursor:"pointer" }}>
+            Activar en el celu
+          </button>
+        )}
+        {permiso === "denied" && <span style={{ fontSize:9, color:G.textDim }}>Notificaciones bloqueadas en el navegador</span>}
+      </div>
+      {activos.length === 0 ? (
+        <div style={{ fontSize:11, color:"#7AB85A", marginTop:4 }}>✓ Todo al día</div>
+      ) : lista.map(a => (
+        <div key={a.id} style={{ display:"flex", gap:8, alignItems:"flex-start", padding:"7px 0", borderTop:`1px solid ${G.border}` }}>
+          <span style={{ fontSize:16 }}>{a.icono}</span>
+          <div onClick={() => onAccion && onAccion(a.accion)} style={{ flex:1, minWidth:0, cursor:"pointer" }}>
+            <div style={{ fontSize:12, fontWeight:600, color:colorNivel(a.nivel) }}>{a.titulo}</div>
+            <div style={{ fontSize:11, color:G.textSec, marginTop:1, lineHeight:1.4 }}>{a.detalle}</div>
+          </div>
+          <button onClick={() => marcar(a)} aria-label="Listo" title="Listo por hoy"
+            style={{ background:"none", border:`1px solid ${G.border}`, borderRadius:3, color:G.textSec, fontSize:11, padding:"3px 7px", cursor:"pointer" }}>✓</button>
+        </div>
+      ))}
+      {activos.length > 3 && (
+        <button onClick={() => setAbierto(x => !x)} style={{ background:"none", border:"none", color:G.textSec, fontSize:11, textDecoration:"underline", cursor:"pointer", marginTop:4 }}>
+          {abierto ? "Ver menos" : `Ver los ${activos.length} avisos`}
+        </button>
+      )}
+    </div>
+  );
+}
+
+// Notifica aunque el panel no esté a la vista (app abierta en otra pantalla)
+function VpNotificador() {
+  const avisos = useAvisos();
+  useEffect(() => { avRegistrarSW(); }, []);
+  useEffect(() => { if (avisos) avNotificar(avisos); }, [avisos]);
+  return null;
 }
 
 function VpFinanzas({ onBack }) {
@@ -9533,6 +10017,16 @@ function VpFinanzas({ onBack }) {
             <FinFila label="Gastos variables" valor={datos.variables} signo="−"/>
             <FinFila label="Ahorro" valor={Math.abs(datos.ahorro)} signo={datos.ahorro < 0 ? "−" : ""}
               color={finColorAhorro(datos.ahorro)} fuerte/>
+            {datos.cargaIngresos && datos.ingresos > 0 && (() => {
+              const tasa = datos.ahorro / datos.ingresos * 100;
+              const color = tasa >= 50 ? "#7AB85A" : tasa >= 43 ? G.gold : "#C9724C";
+              return (
+                <div style={{ display:"flex", justifyContent:"space-between", fontSize:12, marginTop:4 }}>
+                  <span style={{ color:G.textSec }}>Tasa de ahorro <span style={{ fontSize:10 }}>(meta 50%, piso 43%)</span></span>
+                  <span style={{ color, fontWeight:700 }}>{Math.round(tasa)}%</span>
+                </div>
+              );
+            })()}
             {datos.fijosPendientes > 0 && (
               <div style={{ fontSize:11, color:G.textSec, marginTop:6 }}>
                 Te faltan pagar ${gfFmt(datos.fijosPendientes)} de fijos. Si los pagás, el ahorro queda en{" "}
@@ -9732,6 +10226,12 @@ function VpApp() {
         onSelectPreparar={() => { setPrepararDesde("selector"); setMostrarPreparar(true); }}
         onSelectFijos={() => { setFijosDesde("selector"); setMostrarFijos(true); }}
         onSelectFinanzas={() => setMostrarFinanzas(true)}
+        onAccionAviso={accion => {
+          if (accion === "gasto") { try { window.dispatchEvent(new CustomEvent("vp-abrir-gasto")); } catch(e) {} return; }
+          if (accion === "fijos") { setFijosDesde("selector"); setMostrarFijos(true); return; }
+          try { sessionStorage.setItem("vp_fin_tab", accion === "meta" ? "meta" : "mes"); } catch(e) {}
+          setMostrarFinanzas(true);
+        }}
       />
     );
   }
@@ -9860,7 +10360,9 @@ const GR_CATEGORIAS = [
   { sector:"auto",          label:"Auto/Nafta" },
   { sector:"salud",         label:"Salud" },
   { sector:"salidas",       label:"Salidas" },
-  { sector:"otros",         label:"Otros" },
+  { sector:"otros",         label:"Varios" },
+  { sector:"imprevistos",   label:"Imprevistos" },
+  { sector:"casa_ituzaingo", label:"Casa Ituzaingó" },
 ];
 function grHoyISO() {
   const d = new Date();
@@ -9886,6 +10388,10 @@ function VpGastoRapido() {
   function abrir() {
     setMonto(""); setNota(""); setErr(""); setFecha(grHoyISO()); setAbierto(true);
   }
+  useEffect(() => {
+    window.addEventListener("vp-abrir-gasto", abrir);
+    return () => window.removeEventListener("vp-abrir-gasto", abrir);
+  }, []);
   async function guardar() {
     const m = gfMonto(monto);
     if (!m) { setErr("Poné un monto"); return; }
@@ -10070,6 +10576,7 @@ export default function App(){
     <>
       <VpApp />
       <VpGastoRapido />
+      <VpNotificador />
     </>
   );
 }
