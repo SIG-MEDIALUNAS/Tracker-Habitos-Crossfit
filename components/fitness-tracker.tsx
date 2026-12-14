@@ -8722,7 +8722,8 @@ function VpMetaDepto() {
 }
 
 function VpFinanzas({ onBack }) {
-  const [tab, setTab] = useState("mes"); // mes | meta
+  const [tab, setTab] = useState(() => { try { return sessionStorage.getItem("vp_fin_tab") || "mes"; } catch(e) { return "mes"; } }); // mes | meta
+  useEffect(() => { try { sessionStorage.setItem("vp_fin_tab", tab); } catch(e) {} }, [tab]);
   const [mid, setMid] = useState(vpMesId());
   const { cargando, datos } = useFinMes(mid);
   const [items, setItems] = useState(null);
@@ -8843,25 +8844,44 @@ function VpFinanzas({ onBack }) {
   );
 }
 
+// Pantalla actual guardada en la pestaña (sessionStorage): al recargar, la app vuelve donde estabas
+const VP_NAV_KEY = "vp_nav_v1";
+function vpLeerNav() {
+  try { return JSON.parse(sessionStorage.getItem(VP_NAV_KEY) || "{}") || {}; } catch(e) { return {}; }
+}
+
 function VpApp() {
-  const [pilarInicial, setPilarInicial] = useState(null);
-  const [mostrarCompras, setMostrarCompras] = useState(false);
-  const [mostrarLogros, setMostrarLogros]   = useState(false);
-  const [mostrarPlan, setMostrarPlan]       = useState(false);
-  const [mostrarFijos, setMostrarFijos]     = useState(false);
-  const [mostrarFinanzas, setMostrarFinanzas] = useState(false);
-  const [fijosDesde, setFijosDesde]         = useState("selector");
-  const [mostrarStock, setMostrarStock]     = useState(false);
-  const [mostrarCocina, setMostrarCocina]   = useState(false);
-  const [mostrarRecetas, setMostrarRecetas] = useState(false);
-  const [mostrarTablaNutricional, setMostrarTablaNutricional] = useState(false);
-  const [mostrarCalculadoraObjetivo, setMostrarCalculadoraObjetivo] = useState(false);
-  const [mostrarHistorialFitness, setMostrarHistorialFitness] = useState(false);
-  const [recetaParaCocinar, setRecetaParaCocinar] = useState(null);
-  const [selectedMonth, setSelectedMonth] = useState(null);
-  const [nav, setNav]     = useState("month"); // month | week | day
-  const [wIdx, setWIdx]   = useState(0);
-  const [dIdx, setDIdx]   = useState(0);
+  const [ini] = useState(vpLeerNav);
+  const [pilarInicial, setPilarInicial] = useState(ini.pilarInicial ?? null);
+  const [mostrarCompras, setMostrarCompras] = useState(!!ini.mostrarCompras);
+  const [mostrarLogros, setMostrarLogros]   = useState(!!ini.mostrarLogros);
+  const [mostrarPlan, setMostrarPlan]       = useState(!!ini.mostrarPlan);
+  const [mostrarFijos, setMostrarFijos]     = useState(!!ini.mostrarFijos);
+  const [mostrarFinanzas, setMostrarFinanzas] = useState(!!ini.mostrarFinanzas);
+  const [fijosDesde, setFijosDesde]         = useState(ini.fijosDesde || "selector");
+  const [mostrarStock, setMostrarStock]     = useState(!!ini.mostrarStock);
+  const [mostrarCocina, setMostrarCocina]   = useState(!!ini.mostrarCocina);
+  const [mostrarRecetas, setMostrarRecetas] = useState(!!ini.mostrarRecetas);
+  const [mostrarTablaNutricional, setMostrarTablaNutricional] = useState(!!ini.mostrarTablaNutricional);
+  const [mostrarCalculadoraObjetivo, setMostrarCalculadoraObjetivo] = useState(!!ini.mostrarCalculadoraObjetivo);
+  const [mostrarHistorialFitness, setMostrarHistorialFitness] = useState(!!ini.mostrarHistorialFitness);
+  const [recetaParaCocinar, setRecetaParaCocinar] = useState(ini.recetaParaCocinar ?? null);
+  const [selectedMonth, setSelectedMonth] = useState(() => ALL_MONTHS.find(m => m.id === ini.selectedMonthId) || null);
+  const [nav, setNav]     = useState(ini.nav || "month"); // month | week | day
+  const [wIdx, setWIdx]   = useState(ini.wIdx || 0);
+  const [dIdx, setDIdx]   = useState(ini.dIdx || 0);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(VP_NAV_KEY, JSON.stringify({
+        pilarInicial, mostrarCompras, mostrarLogros, mostrarPlan, mostrarFijos, mostrarFinanzas, fijosDesde,
+        mostrarStock, mostrarCocina, mostrarRecetas, mostrarTablaNutricional, mostrarCalculadoraObjetivo,
+        mostrarHistorialFitness, recetaParaCocinar, selectedMonthId: selectedMonth?.id || null, nav, wIdx, dIdx,
+      }));
+    } catch(e) {}
+  }, [pilarInicial, mostrarCompras, mostrarLogros, mostrarPlan, mostrarFijos, mostrarFinanzas, fijosDesde,
+      mostrarStock, mostrarCocina, mostrarRecetas, mostrarTablaNutricional, mostrarCalculadoraObjetivo,
+      mostrarHistorialFitness, recetaParaCocinar, selectedMonth, nav, wIdx, dIdx]);
 
   function irAHoy(pilarId) {
     const { mesId, wIdx: wHoy, dIdx: dHoy } = hoyVp();
