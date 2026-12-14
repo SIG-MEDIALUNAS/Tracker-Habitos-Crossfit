@@ -280,6 +280,14 @@ function LoginScreen({ onLogin }) {
           </button>
         </div>
 
+        {/* Saltear la intro */}
+        <button type="button" onClick={handleComenzar}
+          style={{position:"absolute", top:16, right:16, zIndex:20, background:"none",
+            border:`1px solid ${G.gold}44`, color:`${G.gold}aa`, fontSize:11, letterSpacing:2,
+            padding:"8px 12px", borderRadius:2, cursor:"pointer", fontFamily:"inherit"}}>
+          SALTEAR ›
+        </button>
+
         {/* Línea inferior */}
         <div style={{position:"absolute", bottom:24, fontSize:9, color:"#333", letterSpacing:2}}>
           UN NUEVO COMIENZO · TAPAS 2 · 14.06.2026
@@ -1376,6 +1384,11 @@ const VP_SECTORES_COMPRA = [
   { id:"supermercado", label:"Supermercado",  emoji:"🛒", color:"#6FA3D4" },
   { id:"auto",         label:"Auto",          emoji:"🚗", color:"#A07AC9" },
   { id:"pendientes",   label:"Pendientes",    emoji:"📌", color:"#C9A84C" },
+  // Solo para gastos sueltos (botón "+ Gasto"): no aparecen como pestañas de la lista de compras
+  { id:"comida_afuera", label:"Comida afuera", emoji:"🍔", color:"#D98E4C", soloGasto:true },
+  { id:"salud",         label:"Salud",         emoji:"💊", color:"#5FB38A", soloGasto:true },
+  { id:"salidas",       label:"Salidas",       emoji:"🎉", color:"#C96FA8", soloGasto:true },
+  { id:"otros",         label:"Otros",         emoji:"📦", color:"#8A8A8A", soloGasto:true },
 ];
 
 // ── Helpers de tiempo para compras ───────────────────────────────────────────
@@ -1416,6 +1429,42 @@ function vpMesActualTs() {
 function vpComprasActivasPath()  { return `vida_personal/_compras/activos/lista`; }
 function vpComprasSemanaPath(sid) { return `vida_personal/_compras/semanas/${sid}`; }
 function vpComprasMesPath(mid)    { return `vida_personal/_compras/meses/${mid}`; }
+
+// Registra un gasto (compra tildada o gasto suelto) en el historial semanal y mensual.
+// Devuelve los documentos actualizados. Avisa a las pantallas abiertas con el evento "vp-gasto".
+async function vpArchivarGasto(item, ts) {
+  if (!firebaseOk) return null;
+  const sid  = vpSemanaId(ts);
+  const mid  = vpMesId(ts);
+  const dia  = vpDiaNombre(ts);
+  const monto = item.monto || 0;
+
+  const snapS = await getDoc(doc(db, vpComprasSemanaPath(sid)));
+  const sem = snapS.exists() ? snapS.data() : { sid, dias:{}, total:0 };
+  sem.dias = sem.dias || {};
+  const diaData = sem.dias[dia] || { items:[], total:0 };
+  diaData.items = [...(diaData.items||[]), {
+    texto:item.texto, cantidad:item.cantidad ?? null, unidad:item.unidad ?? null,
+    monto, sector:item.sector, ts,
+  }];
+  diaData.total = (diaData.total||0) + monto;
+  sem.dias[dia] = diaData;
+  sem.total = (sem.total||0) + monto;
+  await setDoc(doc(db, vpComprasSemanaPath(sid)), sem);
+
+  const snapM = await getDoc(doc(db, vpComprasMesPath(mid)));
+  const mes = snapM.exists() ? snapM.data() : { mid, semanas:{}, total:0 };
+  mes.semanas = mes.semanas || {};
+  mes.semanas[sid] = mes.semanas[sid] || { total:0, cantItems:0 };
+  mes.semanas[sid].total = (mes.semanas[sid].total||0) + monto;
+  mes.semanas[sid].cantItems = (mes.semanas[sid].cantItems||0) + 1;
+  mes.semanas[sid].sid = sid;
+  mes.total = (mes.total||0) + monto;
+  await setDoc(doc(db, vpComprasMesPath(mid)), mes);
+
+  try { window.dispatchEvent(new CustomEvent("vp-gasto", { detail:{ sid, mid, sem, mes } })); } catch(e) {}
+  return { sid, mid, sem, mes };
+}
 
 function VpListaCompras({ onBack, onAbrirStock, onAbrirFijos }) {
   // ── Items activos (pendientes de comprar o comprados recientemente) ──────────
@@ -1500,37 +1549,19 @@ function VpListaCompras({ onBack, onAbrirStock, onAbrirFijos }) {
 
   // ── Archivar un item comprado en el registro semanal/mensual ─────────────────
   async function archivarCompra(item, ts) {
-    if (!firebaseOk) return;
-    const sid  = vpSemanaId(ts);
-    const mid  = vpMesId(ts);
-    const dia  = vpDiaNombre(ts);
-    const monto = item.monto || 0;
-
-    // Actualizar semana
-    const snapS = await getDoc(doc(db, vpComprasSemanaPath(sid)));
-    const sem = snapS.exists() ? snapS.data() : { sid, dias:{}, total:0 };
-    const diaData = sem.dias[dia] || { items:[], total:0 };
-    diaData.items = [...(diaData.items||[]), {
-      texto:item.texto, cantidad:item.cantidad, unidad:item.unidad,
-      monto, sector:item.sector, ts,
-    }];
-    diaData.total = (diaData.total||0) + monto;
-    sem.dias[dia] = diaData;
-    sem.total = (sem.total||0) + monto;
-    await setDoc(doc(db, vpComprasSemanaPath(sid)), sem);
-    if (sid===sidActual) setSemanaActual({...sem});
-
-    // Actualizar mes
-    const snapM = await getDoc(doc(db, vpComprasMesPath(mid)));
-    const mes = snapM.exists() ? snapM.data() : { mid, semanas:{}, total:0 };
-    mes.semanas[sid] = mes.semanas[sid] || { total:0, cantItems:0 };
-    mes.semanas[sid].total = (mes.semanas[sid].total||0) + monto;
-    mes.semanas[sid].cantItems = (mes.semanas[sid].cantItems||0) + 1;
-    mes.semanas[sid].sid = sid;
-    mes.total = (mes.total||0) + monto;
-    await setDoc(doc(db, vpComprasMesPath(mid)), mes);
-    if (mid===midActual) setMesActual({...mes});
+    await vpArchivarGasto(item, ts); // el evento "vp-gasto" actualiza semana/mes en pantalla
   }
+
+  // Refrescar totales cuando se registra un gasto (desde acá o desde el botón "+ Gasto")
+  useEffect(() => {
+    function alGasto(e) {
+      const d = e.detail || {};
+      if (d.sid === sidActual) setSemanaActual({ ...d.sem });
+      if (d.mid === midActual) setMesActual({ ...d.mes });
+    }
+    window.addEventListener("vp-gasto", alGasto);
+    return () => window.removeEventListener("vp-gasto", alGasto);
+  }, []);
 
   // ── Cargar historial de semanas/meses pasados ────────────────────────────────
   async function cargarHistorialSemanas() {
@@ -1948,7 +1979,7 @@ function VpListaCompras({ onBack, onAbrirStock, onAbrirFijos }) {
 
       {/* Tabs sectores */}
       <div style={{display:"flex",gap:4,marginBottom:12,overflowX:"auto"}}>
-        {VP_SECTORES_COMPRA.map(s => {
+        {VP_SECTORES_COMPRA.filter(s => !s.soloGasto).map(s => {
           const active = sectorActivo===s.id;
           return (
             <button key={s.id} onClick={()=>setSectorActivo(s.id)}
@@ -8452,6 +8483,129 @@ function VpApp() {
 // APP ROOT — Jarvis Wake Up → Un Nuevo Comienzo
 // ═══════════════════════════════════════════════════════════════════════════════
 // ═══════════════════════════════════════════════════════════════════════════
+// "+ GASTO" — botón flotante para cargar un gasto suelto en 2 toques.
+// Guarda en el mismo historial que las compras (semana/mes), así suma en
+// totales y rankings por categoría.
+// ═══════════════════════════════════════════════════════════════════════════
+const GR_CATEGORIAS = [
+  { sector:"supermercado",  label:"Súper" },
+  { sector:"comida_afuera", label:"Comida afuera" },
+  { sector:"auto",          label:"Auto/Nafta" },
+  { sector:"salud",         label:"Salud" },
+  { sector:"salidas",       label:"Salidas" },
+  { sector:"otros",         label:"Otros" },
+];
+function grHoyISO() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+}
+// Fecha elegida (YYYY-MM-DD) → timestamp. Si es hoy, usa la hora actual; si no, el mediodía.
+function grTsDeFecha(iso) {
+  if (iso === grHoyISO()) return Date.now();
+  const [a, m, d] = iso.split("-").map(Number);
+  return new Date(a, m - 1, d, 12, 0, 0).getTime();
+}
+
+function VpGastoRapido() {
+  const [abierto, setAbierto] = useState(false);
+  const [monto, setMonto]     = useState("");
+  const [sector, setSector]   = useState("supermercado");
+  const [nota, setNota]       = useState("");
+  const [fecha, setFecha]     = useState(grHoyISO);
+  const [guardando, setGuardando] = useState(false);
+  const [err, setErr]         = useState("");
+  const [aviso, setAviso]     = useState("");
+
+  function abrir() {
+    setMonto(""); setNota(""); setErr(""); setFecha(grHoyISO()); setAbierto(true);
+  }
+  async function guardar() {
+    const m = gfMonto(monto);
+    if (!m) { setErr("Poné un monto"); return; }
+    if (!fecha || fecha > grHoyISO()) { setErr("La fecha no puede ser futura"); return; }
+    const cat = GR_CATEGORIAS.find(c => c.sector === sector);
+    setGuardando(true); setErr("");
+    try {
+      const r = await vpArchivarGasto({ texto: nota.trim() || cat.label, monto: m, sector }, grTsDeFecha(fecha));
+      if (!r) throw new Error("sin conexión");
+      setAbierto(false);
+      setAviso(`✓ $${gfFmt(m)} en ${cat.label}`);
+      setTimeout(() => setAviso(""), 2500);
+    } catch(e) {
+      setErr("No se pudo guardar. Revisá la conexión");
+    }
+    setGuardando(false);
+  }
+
+  return (
+    <>
+      {aviso && (
+        <div style={{position:"fixed",left:"50%",bottom:92,transform:"translateX(-50%)",zIndex:60,
+          background:G.okBg,border:`1px solid ${G.ok}`,color:"#B5D99C",fontSize:13,padding:"8px 14px",
+          borderRadius:4,fontFamily:"system-ui,sans-serif",whiteSpace:"nowrap"}}>{aviso}</div>
+      )}
+      {!abierto && (
+        <button onClick={abrir} aria-label="Cargar gasto"
+          style={{position:"fixed",right:16,bottom:"calc(20px + env(safe-area-inset-bottom))",zIndex:50,
+            background:G.gold,color:"#000",border:"none",borderRadius:28,padding:"14px 18px",
+            fontSize:15,fontWeight:700,boxShadow:"0 4px 18px #000a",cursor:"pointer",
+            fontFamily:"system-ui,sans-serif",touchAction:"manipulation"}}>
+          + Gasto
+        </button>
+      )}
+      {abierto && (
+        <div onClick={() => !guardando && setAbierto(false)}
+          style={{position:"fixed",inset:0,background:"#000b",zIndex:70,display:"flex",alignItems:"flex-end",justifyContent:"center"}}>
+          <div onClick={e => e.stopPropagation()}
+            style={{width:"100%",maxWidth:430,background:G.surf,borderTop:`1px solid ${G.gold}66`,
+              borderRadius:"12px 12px 0 0",padding:"18px 16px calc(18px + env(safe-area-inset-bottom))",
+              fontFamily:"system-ui,sans-serif",boxSizing:"border-box"}}>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12}}>
+              <div style={{fontSize:10,color:G.gold,letterSpacing:3}}>NUEVO GASTO</div>
+              <button onClick={() => setAbierto(false)}
+                style={{background:"none",border:"none",color:G.textSec,fontSize:20,cursor:"pointer"}}>×</button>
+            </div>
+            <div style={{display:"flex",alignItems:"center",gap:6,marginBottom:12}}>
+              <span style={{fontSize:26,color:G.textSec}}>$</span>
+              <input autoFocus inputMode="decimal" placeholder="0" value={monto}
+                onChange={e => setMonto(e.target.value)} onKeyDown={e => e.key==="Enter" && guardar()}
+                style={{...S.inp(!!err && !gfMonto(monto)),flex:1,fontSize:28,padding:"8px 10px",fontWeight:600}}/>
+            </div>
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:6,marginBottom:12}}>
+              {GR_CATEGORIAS.map(c => {
+                const info = VP_SECTORES_COMPRA.find(s => s.id === c.sector) || {};
+                const act = sector === c.sector;
+                return (
+                  <button key={c.sector} onClick={() => setSector(c.sector)}
+                    style={{padding:"10px 4px",borderRadius:6,fontSize:12,cursor:"pointer",
+                      border:`1px solid ${act ? info.color : G.border}`,
+                      background:act ? `${info.color}22` : G.surf2,
+                      color:act ? info.color : G.textSec,fontWeight:act ? 600 : 400}}>
+                    <div style={{fontSize:18}}>{info.emoji}</div>{c.label}
+                  </button>
+                );
+              })}
+            </div>
+            <div style={{display:"flex",gap:6,marginBottom:12}}>
+              <input placeholder="Detalle (opcional)" value={nota} onChange={e => setNota(e.target.value)}
+                style={{...S.inp(false),flex:2,fontSize:16}}/>
+              <input type="date" value={fecha} max={grHoyISO()} onChange={e => setFecha(e.target.value)}
+                style={{...S.inp(false),flex:1,fontSize:14,colorScheme:"dark"}}/>
+            </div>
+            <button onClick={guardar} disabled={guardando}
+              style={{width:"100%",padding:"14px",background:G.gold,border:"none",borderRadius:4,color:"#000",
+                fontSize:15,fontWeight:700,cursor:"pointer",opacity:guardando ? .6 : 1}}>
+              {guardando ? "Guardando…" : "Guardar gasto"}
+            </button>
+            {err && <div style={{fontSize:12,color:"#C9724C",marginTop:10,textAlign:"center"}}>{err}</div>}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // ACCESO — login con Firebase Auth (email + contraseña). Sin sesión no se
 // muestra nada ni se leen datos: las reglas de Firestore exigen el usuario.
 // La sesión queda guardada en el dispositivo, así que se entra una sola vez.
@@ -8504,7 +8658,14 @@ function AccesoScreen() {
 
 export default function App(){
   const [usuario, setUsuario] = useState(undefined); // undefined = verificando sesión
-  const [activo,setActivo]=useState(false);
+  // La intro (Jarvis + versículo) se muestra una sola vez por día
+  const [activo,setActivo]=useState(() => {
+    try { return localStorage.getItem("vp_intro_visto") === grHoyISO(); } catch(e) { return false; }
+  });
+  function terminarIntro() {
+    try { localStorage.setItem("vp_intro_visto", grHoyISO()); } catch(e) {}
+    setActivo(true);
+  }
 
   useEffect(() => {
     if (!auth) { setUsuario(null); return; }
@@ -8514,7 +8675,12 @@ export default function App(){
   if (usuario === undefined) return <div style={{minHeight:"100vh",background:"#000"}}/>;
   if (!usuario) return <AccesoScreen/>;
 
-  if(!activo) return <LoginScreen onLogin={()=>setActivo(true)}/>;
+  if(!activo) return <LoginScreen onLogin={terminarIntro}/>;
 
-  return <VpApp />;
+  return (
+    <>
+      <VpApp />
+      <VpGastoRapido />
+    </>
+  );
 }
