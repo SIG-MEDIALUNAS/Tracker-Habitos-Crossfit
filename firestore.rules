@@ -1,12 +1,12 @@
 rules_version = '2';
 
-// Solo tu usuario puede leer y escribir. Reemplazá TU_UID por el UID que
-// aparece en Firebase Console > Authentication > Users.
+// Solo tu usuario puede leer y escribir. El UID es el de
+// Firebase Console > Authentication > Users.
 // Publicar estas reglas RECIÉN después de que la versión con login esté en vivo.
 service cloud.firestore {
   match /databases/{database}/documents {
     match /{document=**} {
-      allow read, write: if request.auth != null && request.auth.uid == "TU_UID";
+      allow read, write: if request.auth != null && request.auth.uid == "anITrtAG73OzD06ZcRsffVTNo9H2";
     }
   }
 }
