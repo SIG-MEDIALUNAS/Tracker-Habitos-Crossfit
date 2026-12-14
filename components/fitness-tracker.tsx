@@ -3240,6 +3240,10 @@ function vpMacrosCrudo(nombre, gramos) {
   return { kcal:ref.kcal*k, carbs:ref.carbs*k, prot:ref.prot*k, grasas:ref.grasas*k, encontrado:true, alimentoUsado:ref.nombre };
 }
 
+// Desayuno diario por defecto: 4 huevos fritos con manteca light + 2 Rapiditas con
+// 2 cdas de Finlandia light. Valores aproximados, editables en la pantalla.
+const VP_PREP_DESAYUNO = { texto:"4 huevos fritos (manteca light) + 2 Rapiditas con Finlandia light", kcal:"610", prot:"34", carbs:"38", grasas:"33" };
+
 const VP_PREP_EJEMPLO = [
   { id:"c1", nombre:"Pollo", ingredientes:[{ nombre:"Pechuga de Pollo (sin piel)", crudo:"1000" }], cocido:"", objetivo:"" },
   { id:"c2", nombre:"Mix papa y zanahoria", ingredientes:[{ nombre:"Papa", crudo:"700" },{ nombre:"Zanahoria", crudo:"350" }], cocido:"", objetivo:"" },
@@ -3252,6 +3256,9 @@ function VpPrepararTuppers({ onBack, onAbrirStock, onAbrirTabla }) {
   const [nTuppers, setNTuppers]       = useState("4");
   const [aceite, setAceite]           = useState("0");       // cucharadas de aceite por tupper al servir
   const [misFactores, setMisFactores] = useState({});        // { "pollo": 0.71 } por nombre de componente
+  // Desayuno de todos los días: se descuenta del objetivo diario antes de repartir el resto entre los tuppers
+  const [desayuno, setDesayuno]       = useState(VP_PREP_DESAYUNO);
+  const [editDesayuno, setEditDesayuno] = useState(false);
   const [nombreLote, setNombreLote]   = useState("");
   const [descontar, setDescontar]     = useState(true);
   const [stock, setStock]             = useState([]);
@@ -3275,6 +3282,7 @@ function VpPrepararTuppers({ onBack, onAbrirStock, onAbrirTabla }) {
         if (d.nTuppers) setNTuppers(String(d.nTuppers));
         if (d.aceite != null) setAceite(String(d.aceite));
         if (d.misFactores) setMisFactores(d.misFactores);
+        if (d.desayuno) setDesayuno(d.desayuno);
       }
       if (snapS?.exists()) setStock(snapS.data().items || []);
       setLoading(false);
@@ -3286,11 +3294,11 @@ function VpPrepararTuppers({ onBack, onAbrirStock, onAbrirTabla }) {
     if (loading || !firebaseOk) return;
     const t = setTimeout(() => {
       setDoc(doc(db, vpPrepararTuppersPath()), {
-        componentes, nTuppers: parseInt(nTuppers)||1, aceite: planNum(aceite)||0, misFactores,
+        componentes, nTuppers: parseInt(nTuppers)||1, aceite: planNum(aceite)||0, misFactores, desayuno,
       }).catch(()=>{});
     }, 700);
     return () => clearTimeout(t);
-  }, [JSON.stringify(componentes), nTuppers, aceite, JSON.stringify(misFactores), loading]);
+  }, [JSON.stringify(componentes), nTuppers, aceite, JSON.stringify(misFactores), JSON.stringify(desayuno), loading]);
 
   const fmt  = n => (n==null||isNaN(n)) ? "–" : n.toLocaleString("es-AR",{maximumFractionDigits:0});
   const fmt1 = n => (n==null||isNaN(n)) ? "–" : n.toLocaleString("es-AR",{maximumFractionDigits:1});
@@ -3345,8 +3353,10 @@ function VpPrepararTuppers({ onBack, onAbrirStock, onAbrirTabla }) {
     const noDes = (plan.reparto||[]).filter(r => r.id !== "desayuno");
     comidasTupper = noDes.length;
     if (noDes.length) {
-      const s = noDes.reduce((acc,r)=>sumar(acc, planMacrosComida(perfil, planNum(r.pct)||0)), cero);
-      objetivo = { kcal:s.kcal/noDes.length, carbs:s.carbs/noDes.length, prot:s.prot/noDes.length, grasas:s.grasas/noDes.length };
+      // Objetivo del día − desayuno fijo, repartido en partes iguales entre las comidas de tupper
+      const n = noDes.length;
+      const resto = k => Math.max(0, (planNum(perfil[k])||0) - (planNum(desayuno[k])||0)) / n;
+      objetivo = { kcal:resto("kcal"), carbs:resto("carbs"), prot:resto("prot"), grasas:resto("grasas") };
     }
     objetivoDia = { kcal: planNum(perfil.kcal)||0 };
   }
@@ -3489,8 +3499,8 @@ function VpPrepararTuppers({ onBack, onAbrirStock, onAbrirTabla }) {
   function resumenDia(m) {
     if (!objetivoDia?.kcal || !comidasTupper) return null;
     const kcalTuppers = m.kcal * comidasTupper;
-    const desayuno = plan ? planMacrosComida(plan.perfil, planNum((plan.reparto||[]).find(r=>r.id==="desayuno")?.pct)||0).kcal : 0;
-    const totalDia = kcalTuppers + desayuno;
+    const kcalDesayuno = planNum(desayuno.kcal) || 0;
+    const totalDia = kcalTuppers + kcalDesayuno;
     const pct = totalDia / objetivoDia.kcal;
     const msg = pct < 0.8
       ? "Quedás muy por debajo de tu objetivo diario: es un déficit demasiado grande para entrenar CrossFit (menos energía y riesgo de perder músculo). Sumá carbos y algo de grasa."
@@ -3498,7 +3508,7 @@ function VpPrepararTuppers({ onBack, onAbrirStock, onAbrirTabla }) {
       : "✓ Quedás cerca de tu objetivo diario, que ya tiene el déficit contemplado.";
     return (
       <div style={{fontSize:11,color:pct<0.8||pct>1.1?"#C9724C":"#7AB85A",lineHeight:1.5,marginTop:6,borderTop:`1px solid ${G.border}`,paddingTop:8}}>
-        Día completo: {comidasTupper} tupper{comidasTupper>1?"s":""} ({fmt(kcalTuppers)} kcal) + desayuno ({fmt(desayuno)}) ≈ <strong>{fmt(totalDia)} kcal</strong> de {fmt(objetivoDia.kcal)} objetivo. {msg}
+        Día completo: {comidasTupper} tupper{comidasTupper>1?"s":""} ({fmt(kcalTuppers)} kcal) + desayuno ({fmt(kcalDesayuno)}) ≈ <strong>{fmt(totalDia)} kcal</strong> de {fmt(objetivoDia.kcal)} objetivo. {msg}
       </div>
     );
   }
@@ -3553,6 +3563,29 @@ function VpPrepararTuppers({ onBack, onAbrirStock, onAbrirTabla }) {
           </div>
         </div>
       ))}
+
+      {caja("🍳 DESAYUNO DE TODOS LOS DÍAS", (<>
+        <div onClick={()=>setEditDesayuno(v=>!v)} style={{cursor:"pointer"}}>
+          <div style={{fontSize:12,color:G.text}}>{desayuno.texto || "Desayuno"}</div>
+          <div style={{fontSize:11,color:G.textSec,marginTop:3}}>
+            ≈ {fmt(planNum(desayuno.kcal))} kcal · {fmt(planNum(desayuno.prot))} g prot · {fmt(planNum(desayuno.carbs))} g carbo · {fmt(planNum(desayuno.grasas))} g grasa
+            <span style={{color:G.gold,textDecoration:"underline",marginLeft:6}}>{editDesayuno?"listo":"editar"}</span>
+          </div>
+        </div>
+        {editDesayuno && (
+          <div style={{marginTop:8}}>
+            <input value={desayuno.texto} onChange={e=>setDesayuno({...desayuno,texto:e.target.value})} style={{...inp,marginBottom:6}}/>
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr 1fr",gap:4}}>
+              {[["kcal","kcal"],["prot","prot g"],["carbs","carbo g"],["grasas","grasa g"]].map(([k,l]) => (
+                <label key={k} style={{fontSize:10,color:G.textSec}}>{l}
+                  <input value={desayuno[k]} onChange={e=>setDesayuno({...desayuno,[k]:e.target.value})} inputMode="decimal" style={{...inp,padding:"7px 6px",textAlign:"center"}}/>
+                </label>
+              ))}
+            </div>
+          </div>
+        )}
+        <div style={{fontSize:10,color:G.textDim,marginTop:6}}>Se descuenta de tu objetivo diario y el resto se reparte entre los tuppers.</div>
+      </>))}
 
       {modo === "cocinar" ? (<>
         {/* 1) INGREDIENTES + 2) COCCIÓN por componente */}
