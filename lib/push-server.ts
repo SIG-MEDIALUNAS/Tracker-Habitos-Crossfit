@@ -117,6 +117,14 @@ export async function calcularAvisos(): Promise<Aviso[]> {
   return av.sort((a, b) => orden[a.nivel] - orden[b.nivel]);
 }
 
+// El emoji del título pasa a ser el ícono de la notificación (public/av/<código>.png)
+const ICONOS = ["1f381","1f389","1f3c1","1f3e0","1f3e1","1f422","1f4b2","1f4b5","1f4c9","1f4ca","1f4cb","1f4dd","1f50e","1f514","1f534","1f5d3","1f7e1","23f3"];
+function separarEmoji(titulo: string) {
+  const m = titulo.match(/^(\p{Extended_Pictographic})\uFE0F?\s*/u);
+  const cp = m ? (m[1].codePointAt(0) as number).toString(16) : "";
+  return { titulo: m ? titulo.slice(m[0].length) : titulo, icono: `/av/${ICONOS.includes(cp) ? cp : "1f514"}.png` };
+}
+
 // ── Envío ─────────────────────────────────────────────────────────────────
 export async function enviar(avisos: { id: string; titulo: string; cuerpo: string }[]) {
   webpush.setVapidDetails("https://tracker-habitos-crossfit.vercel.app",
@@ -128,7 +136,7 @@ export async function enviar(avisos: { id: string; titulo: string; cuerpo: strin
   for (const s of subs) {
     for (const a of avisos) {
       try {
-        await webpush.sendNotification(s, JSON.stringify({ titulo: a.titulo, cuerpo: a.cuerpo, tag: a.id }), { TTL: 12 * 3600 });
+        await webpush.sendNotification(s, JSON.stringify({ ...separarEmoji(a.titulo), cuerpo: a.cuerpo, tag: a.id }), { TTL: 12 * 3600 });
         enviados++;
       } catch (e: any) {
         if (e?.statusCode === 404 || e?.statusCode === 410) { vencidas.add(s.endpoint); break; }

@@ -9866,6 +9866,13 @@ function useAvisos() {
 }
 
 // Service worker + notificaciones del sistema
+const AV_MAX_DIA = 3;
+// Ícono de la notificación según el emoji del aviso (public/av/<código>.png)
+const AV_ICONOS = ["1f381","1f389","1f3c1","1f3e0","1f3e1","1f422","1f4b2","1f4b5","1f4c9","1f4ca","1f4cb","1f4dd","1f50e","1f514","1f534","1f5d3","1f7e1","23f3"];
+function avIcono(emoji) {
+  const cp = emoji ? emoji.codePointAt(0).toString(16) : "";
+  return AV_ICONOS.includes(cp) ? `/av/${cp}.png` : "/av/1f514.png";
+}
 function avSoportaNotif() { return typeof window !== "undefined" && "Notification" in window && "serviceWorker" in navigator; }
 async function avRegistrarSW() {
   if (!avSoportaNotif()) return null;
@@ -9876,12 +9883,15 @@ async function avNotificar(avisos) {
   const reg = await navigator.serviceWorker.ready.catch(() => null);
   if (!reg) return;
   const ok = avLsDia(AV_LS_OK), ya = avLsDia(AV_LS_NOTIF);
+  // Pocas por día: si llegan muchas juntas, Chrome las marca como posible spam
+  let enviadas = Object.keys(ya.ids).length;
   for (const a of avisos) {
+    if (enviadas >= AV_MAX_DIA) break;
     if (a.nivel === "info" && !a.id.startsWith("hito_")) continue;
     if (ok.ids[a.id] || ya.ids[a.id]) continue;
     try {
-      await reg.showNotification(`${a.icono} ${a.titulo}`, { body:a.detalle, tag:a.id, icon:"/icon-192.png", badge:"/icon-192.png", data:{ accion:a.accion } });
-      ya.ids[a.id] = 1;
+      await reg.showNotification(a.titulo, { body:a.detalle, tag:a.id, icon:avIcono(a.icono), badge:"/badge-96.png", data:{ accion:a.accion } });
+      ya.ids[a.id] = 1; enviadas++;
     } catch(e) {}
   }
   gfLsSet(AV_LS_NOTIF, ya);

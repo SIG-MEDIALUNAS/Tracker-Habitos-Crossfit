@@ -9,7 +9,7 @@ self.addEventListener("push", (e) => {
   try { d = e.data ? e.data.json() : {}; } catch (err) { d = { titulo: e.data && e.data.text() }; }
   e.waitUntil(
     self.registration.showNotification(d.titulo || "Avisos de tu plan", {
-      body: d.cuerpo || "", tag: d.tag || "aviso", icon: "/icon-192.png", badge: "/icon-192.png",
+      body: d.cuerpo || "", tag: d.tag || "aviso", icon: d.icono || "/av/1f514.png", badge: "/badge-96.png",
     })
   );
 });
